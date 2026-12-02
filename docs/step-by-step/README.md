@@ -74,6 +74,12 @@ expect ±20%. AliExpress takes 1-4 weeks; Amazon is fast but often sells multipa
 | ✓ | Item | Qty | Price |
 |---|---|---|---|
 | ☐ | **Seeed Studio XIAO ESP32S3 Sense**: the *Sense* version, with the camera board, microphone and Wi-Fi antenna (Kubii, Gotronic, Mouser, seeedstudio.com, AliExpress) | 1 | 15-25 € |
+| ☐ | *Only for the smaller "eye" version:* **OV2640 camera with a ~75 mm cable**, 24 pins, 0.5 mm (sold for ESP32-CAM; check the listing or reviews say it works with the XIAO ESP32S3 Sense) | 1 | 3-6 € |
+
+Two ways to fit them, both just behind the cat ears
+([pictures](../../hardware/printing/sesame-head/README.md)): the **pod** uses the camera that
+comes with the board (a 14 mm bump, as tall as the ears); the **eye** uses the long-cable
+camera, with the board hidden inside the body (an 11 mm bump, lower than the ears).
 
 ### Optional
 
@@ -120,12 +126,13 @@ Follow [hardware/printing/README.md](../../hardware/printing/README.md): 11 part
 infill, 2 walls, honeycomb. The joints, internal frame and bottom cover need no supports; the
 top cover does. About 150-250 g of filament.
 
-For the camera and microphone, print the **cat** top cover with the slot for them already cut,
-[Top-Cover-Cat-v100-Head.stl](../../hardware/printing/sesame-head/Top-Cover-Cat-v100-Head.stl),
-instead of the normal one, and the small
-[Sesame-Head-Pod.stl](../../hardware/printing/sesame-head/Sesame-Head-Pod.stl) that holds the
-board (no supports). Print the pod first and check the board fits it
-([details](../../hardware/printing/sesame-head/README.md)).
+For the camera and microphone, print the **cat** top cover with the slot already cut instead of
+the normal one, and the small holder (no supports). Print the holder first and check the board
+or camera fits it ([details](../../hardware/printing/sesame-head/README.md)):
+- **Pod** (the board's own camera): [Sesame-Head-Pod.stl](../../hardware/printing/sesame-head/Sesame-Head-Pod.stl)
+  and [Top-Cover-Cat-v100-Head.stl](../../hardware/printing/sesame-head/Top-Cover-Cat-v100-Head.stl)
+- **Eye** (long-cable camera, smaller): [Sesame-Eye.stl](../../hardware/printing/sesame-head/Sesame-Eye.stl)
+  and [Top-Cover-Cat-v100-Eye.stl](../../hardware/printing/sesame-head/Top-Cover-Cat-v100-Eye.stl)
 
 ### 2.2 Get the code onto your PC
 
@@ -245,7 +252,9 @@ Follow the [Build Guide](../build-guide/README.md) phases 3 and 4, then **Calibr
    or double-sided foam tape, facing a gap in the shell (the wire channel at the side) so the
    sound can get out. Keep it clear of the space under the camera pod. Hot glue or tape also holds the small amplifier
    board; make sure its pins can't touch anything metal.
-4. **Fit the eyes and ears** in their pod, just behind the cat ears
+4. **Fit the eyes and ears** just behind the cat ears. For the **eye** version, follow
+   [its fitting steps](../../hardware/printing/sesame-head/README.md#the-eye) (flash the board
+   before closing the cover). For the **pod**
    ([details and pictures](../../hardware/printing/sesame-head/README.md)):
    - Slide the board into the pod from the top: camera out of the front window, USB-C plug at
      the top.

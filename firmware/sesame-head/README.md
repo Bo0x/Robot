@@ -22,6 +22,7 @@ Only two wires connect them: 5 V and ground.
 |---|---|---|
 | **Seeed Studio XIAO ESP32S3 Sense** (camera + microphone + Wi-Fi antenna included) | Kubii, Gotronic, Mouser, seeedstudio.com, AliExpress | 15-25 € |
 | 2 wires (22-26 AWG) to the robot's 5 V and ground rails | the wire kit | |
+| *Optional, for the smaller "eye" holder:* OV2640 camera with a ~75 mm cable (24 pins, 0.5 mm) | AliExpress | 3-6 € |
 
 Make sure it is the **Sense** version (with the camera board), not the plain XIAO ESP32S3.
 
@@ -49,9 +50,9 @@ a metre or two.
 
 - **Power:** the XIAO's **5V** pin to the robot's 5 V rail, **GND** to the ground rail. That's
   all; it talks to the PC by Wi-Fi, not to the robot's board.
-- **Where:** in the printed **pod**, half sunk into the top cover just behind the cat ears:
-  print [the pod and the matching cat top cover](../../hardware/printing/sesame-head/README.md),
-  which has the slot already cut. The camera looks forward over the face, **tilted up 25°**:
+- **Where:** just behind the cat ears, in a printed holder with a matching cat top cover
+  ([both versions](../../hardware/printing/sesame-head/README.md)): the **pod**, half sunk into
+  the cover, or the smaller **eye** with a long-cable camera and the board inside the body. The camera looks forward over the face, **tilted up 25°**:
   the robot is close to the floor, and pointing straight ahead it would see the kids' legs.
   Tilted up, it sees their arms from about 1.5-3 m away, which is what copy-me needs.
 - **Antenna:** stuck inside the cover, on the ceiling behind the pod.
