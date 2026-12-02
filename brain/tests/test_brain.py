@@ -1262,6 +1262,279 @@ class ClipInstallTest(unittest.TestCase):
         self.assertEqual(len(self.bot.clips), 22)
 
 
+# ---------------------------------------------------------------------------
+# The robot's eyes and ears (firmware/sesame-head), faked on local ports
+# ---------------------------------------------------------------------------
+
+class FakeHeadHandler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        if self.path == "/status":
+            data = json.dumps({"head": True, "firmware": "1.0", "mic": True, "micLevel": 3}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class FakeHead:
+    """Status on HTTP, the microphone and camera on raw TCP ports, like the firmware."""
+
+    def __init__(self, key="", mic_bytes=None, frames=None, mic_close_after=None):
+        import socket
+        self.key = key
+        self.mic_bytes = mic_bytes or b""
+        self.mic_close_after = mic_close_after
+        self.frames = frames or []
+        self.mic_connections = 0
+        self.requests = []
+        self.http = FakeServer(FakeHeadHandler)
+        self.socks = []
+        self.ports = {}
+        for name, fn in (("mic", self.serve_mic), ("camera", self.serve_camera)):
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(4)
+            self.socks.append(sock)
+            self.ports[name] = sock.getsockname()[1]
+            threading.Thread(target=self.accept_loop, args=(sock, fn), daemon=True).start()
+
+    def head(self, key=None):
+        from sesame_brain.head import Head
+        return Head("127.0.0.1", self.key if key is None else key,
+                    http_port=self.http.httpd.server_address[1],
+                    mic_port=self.ports["mic"], camera_port=self.ports["camera"])
+
+    def accept_loop(self, sock, fn):
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(conn, fn), daemon=True).start()
+
+    def handle(self, conn, fn):
+        with conn:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    return
+                data += chunk
+            line = data.split(b"\r\n", 1)[0].decode()
+            self.requests.append(line)
+            if self.key and f"key={self.key}" not in line:
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\nwrong key (HEAD_KEY)\n")
+                return
+            try:
+                fn(conn)
+            except OSError:
+                pass
+
+    def serve_mic(self, conn):
+        self.mic_connections += 1
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
+        data = self.mic_bytes if self.mic_close_after is None else self.mic_bytes[:self.mic_close_after]
+        for i in range(0, len(data), 1000):  # odd sizes: frames split across reads
+            conn.sendall(data[i:i + 1000])
+            time.sleep(0.002)
+        if self.mic_close_after is None:
+            time.sleep(5)
+
+    def serve_camera(self, conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n")
+        for jpeg in self.frames:
+            conn.sendall(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpeg)
+                         + jpeg + b"\r\n")
+            time.sleep(0.02)
+        time.sleep(1)
+
+    def close(self):
+        import socket
+        self.http.close()
+        for sock in self.socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+
+def pcm(values) -> bytes:
+    import struct
+    return struct.pack("<%dh" % len(values), *values)
+
+
+class HeadTest(unittest.TestCase):
+    def setUp(self):
+        self.fakes = []
+
+    def tearDown(self):
+        for f in self.fakes:
+            f.close()
+
+    def fake(self, **kw):
+        f = FakeHead(**kw)
+        self.fakes.append(f)
+        return f
+
+    def test_status_and_find(self):
+        from sesame_brain import head
+        fake = self.fake()
+        self.assertTrue(fake.head().status()["head"])
+        with self.assertRaises(head.HeadError):
+            head.Head("127.0.0.1", http_port=1, timeout=0.5).status()
+        self.assertIn("key=s3cret", head.Head("x", "s3cret").stream_url())
+        self.assertNotIn("key", head.Head("x").stream_url())
+        self.assertEqual(head.Head("http://192.168.1.9/").host, "192.168.1.9")
+
+    @unittest.skipIf(np is None, "needs numpy (requirements-voice.txt)")
+    def test_microphone_frames(self):
+        from sesame_brain import head
+        values = [(i * 37) % 2000 - 1000 for i in range(480 * 10)]
+        fake = self.fake(mic_bytes=pcm(values))
+        mic = head.NetworkMicrophone(fake.head(), log=lambda *_: None)
+        mic.start()
+        try:
+            frames = [mic.read(timeout=3) for _ in range(10)]
+        finally:
+            mic.stop()
+        self.assertTrue(all(f is not None and len(f) == 480 for f in frames))
+        got = np.concatenate(frames)
+        self.assertTrue(np.allclose(got, np.array(values, dtype=np.float32) / 32768.0))
+
+    @unittest.skipIf(np is None, "needs numpy (requirements-voice.txt)")
+    def test_microphone_pause_and_reconnect(self):
+        from sesame_brain import head
+        fake = self.fake(mic_bytes=pcm([100] * 480 * 4), mic_close_after=480 * 2 * 2)
+        logs = []
+        mic = head.NetworkMicrophone(fake.head(), log=logs.append, retry_s=0.05)
+        mic.pause()
+        mic.start()
+        try:
+            time.sleep(0.3)
+            self.assertIsNone(mic.read(timeout=0.1))  # paused: the robot is talking
+            with mock.patch.object(head, "RESUME_DISCARD_S", 0.0):
+                mic.resume()
+            self.assertIsNotNone(mic.read(timeout=3))
+            deadline = time.monotonic() + 5
+            while fake.mic_connections < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+        finally:
+            mic.stop()
+        self.assertGreaterEqual(fake.mic_connections, 2)  # the robot went away and came back
+        self.assertTrue(any("lost the robot's microphone" in m for m in logs))
+
+    @unittest.skipIf(np is None, "needs numpy (requirements-voice.txt)")
+    def test_microphone_wrong_key(self):
+        from sesame_brain import head
+        fake = self.fake(key="right")
+        logs = []
+        mic = head.NetworkMicrophone(fake.head(key="wrong"), log=logs.append, retry_s=0.05)
+        mic.start()
+        time.sleep(0.5)
+        mic.stop()
+        self.assertTrue(any("403" in m and "HEAD_KEY" in m for m in logs))
+
+    def test_camera_stream(self):
+        from sesame_brain import head
+        frames = [b"\xff\xd8one\xff\xd9", b"\xff\xd8two\r\n\r\n--frame\xff\xd9", b"\xff\xd8three\xff\xd9"]
+        fake = self.fake(frames=frames, key="k1")
+        cam = head.CameraStream(fake.head().stream_url())
+        try:
+            self.assertTrue(cam.isOpened())
+            time.sleep(0.3)
+            self.assertEqual(cam.read_jpeg(), frames[-1])  # always the newest picture
+            self.assertIsNone(cam.read_jpeg(timeout=0.1))   # nothing new yet
+        finally:
+            cam.release()
+        self.assertIn("GET /stream?key=k1", fake.requests[-1])
+
+    def test_camera_refused(self):
+        from sesame_brain import copyme, head
+        fake = self.fake(key="right")
+        cam = head.CameraStream(fake.head(key="wrong").stream_url())
+        self.assertFalse(cam.isOpened())
+        self.assertIn("403", str(cam.error))
+        with self.assertRaises(copyme.CopyMeError):
+            copyme.open_camera(mock.Mock(), fake.head(key="wrong").stream_url())
+
+    def test_copy_me_uses_the_robots_camera(self):
+        fake = self.fake()
+        session = Session(parse_args(["--dry-run"]), DryRunRobot(), FakeBrain())
+        session.head = fake.head()
+        with mock.patch("sesame_brain.copyme.run_copy_me") as run:
+            session.copy_me(10)
+        self.assertTrue(run.call_args.kwargs["camera"].startswith("http://127.0.0.1:"))
+        session = Session(parse_args(["--dry-run", "--camera", "1"]), DryRunRobot(), FakeBrain())
+        session.head = fake.head()
+        with mock.patch("sesame_brain.copyme.run_copy_me") as run:
+            session.copy_me(10)
+        self.assertEqual(run.call_args.kwargs["camera"], "1")  # a PC webcam when asked for
+
+    def test_cant_see_is_said_out_loud(self):
+        from sesame_brain import copyme
+        session = Session(parse_args(["--dry-run"]), DryRunRobot(), FakeBrain())
+        with mock.patch("sesame_brain.copyme.run_copy_me", side_effect=copyme.CopyMeError("no camera")), \
+             mock.patch.object(session, "say") as say, redirect_stdout(io.StringIO()):
+            session.copy_me(10)
+        say.assert_called_once()
+
+    @unittest.skipIf(np is None, "needs numpy (requirements-voice.txt)")
+    def test_listening_uses_the_robots_microphone(self):
+        from sesame_brain import head, voice
+        fake = self.fake()
+        session = Session(parse_args(["--dry-run", "--listen"]), DryRunRobot(), FakeBrain())
+        session.head = fake.head()
+        with mock.patch.object(voice, "Transcriber") as tr, redirect_stdout(io.StringIO()):
+            tr.return_value.device = "cpu"
+            self.assertTrue(session.start_voice())
+        try:
+            self.assertIsInstance(session.mic, head.NetworkMicrophone)
+        finally:
+            session.listener.stop()
+            session.mic.stop()
+
+
+class UnattendedTest(unittest.TestCase):
+    """The PC is in another room: Sesame Brain waits for the robot and finds its head."""
+
+    def test_waits_for_the_robot(self):
+        from sesame_brain.__main__ import connect_robot
+        args = parse_args(["--wait-for-robot", "--robot", "127.0.0.1:1"])
+        calls = []
+        with mock.patch.object(Robot, "status",
+                               side_effect=[RobotError("off"), RobotError("off"), {"firmware": "2.2"}]), \
+             redirect_stdout(io.StringIO()) as out:
+            bot = connect_robot(args, sleep=calls.append)
+        self.assertIsInstance(bot, Robot)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out.getvalue().count("Waiting for the robot"), 1)
+
+    def test_without_waiting_it_starts_without_robot(self):
+        from sesame_brain.__main__ import connect_robot
+        with mock.patch.object(Robot, "status", side_effect=RobotError("off")), redirect_stdout(io.StringIO()):
+            self.assertIsInstance(connect_robot(parse_args(["--robot", "127.0.0.1:1"])), DryRunRobot)
+
+    def test_connect_head(self):
+        from sesame_brain.__main__ import connect_head
+        fake = FakeHead()
+        try:
+            with redirect_stdout(io.StringIO()):
+                self.assertIsNone(connect_head(parse_args(["--head", "none"]), Robot("x")))
+                self.assertIsNone(connect_head(parse_args([]), DryRunRobot()))  # no robot, no head
+                with mock.patch("sesame_brain.__main__.find_head", return_value=fake.head()) as find:
+                    self.assertIsNotNone(connect_head(parse_args(["--head-key", "k"]), Robot("x")))
+                self.assertEqual(find.call_args.args[:2], ("sesame-head.local", "k"))
+        finally:
+            fake.close()
+
+
 class RenderTest(unittest.TestCase):
     def fake_powershell(self, args, env=None, **kw):
         self.scripts.append(args[-1])

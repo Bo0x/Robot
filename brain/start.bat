@@ -20,6 +20,16 @@ set SESAME_AGE=7
 rem Where Sesame's voice comes from: auto (the robot if it has a speaker), robot or pc.
 set SESAME_SPEAKER=auto
 
+rem The robot's eyes and ears (camera + microphone on the robot, firmware/sesame-head):
+rem auto = use them if the robot has them, none = use this PC's microphone and webcam.
+rem With them, hands-free listening turns on by itself.
+set SESAME_HEAD=auto
+rem The HEAD_KEY from head-config.h, if you set one.
+set SESAME_HEAD_KEY=
+
+rem 1 = if the robot is switched off, wait for it (for a PC that runs Sesame Brain all day).
+set SESAME_WAIT=1
+
 cd /d "%~dp0"
 where py >nul 2>nul
 if %errorlevel%==0 (

@@ -11,6 +11,7 @@ This document provides technical information on the firmware architecture, contr
 > - **Settings and servo calibration are saved** on the robot; Wi-Fi can be remembered if you choose to.
 > - **Board selection** in one place ([board-config.h](board-config.h)), optional **battery monitoring**, **firmware updates over Wi-Fi**.
 > - **2.1:** optional **speaker** ([Speaker](#speaker-optional)): the robot talks, sings and beeps by itself.
+> - **Optional eyes and ears:** a camera and microphone board on the robot ([sesame-head](sesame-head/README.md)), so the PC can be in another room.
 > - **2.2:** **sounds without the PC**: robot noises with moves, and voice clips saved on the robot ([Sounds without the PC](#sounds-without-the-pc)).
 > - **Safer:** a unique Wi-Fi password per robot, every input range-checked, the robot keeps working if the screen fails.
 >
@@ -896,6 +897,13 @@ still has sounds of its own:
 **Room:** with the "Default 4MB with spiffs" partition scheme the robot has about 1.4 MB of file
 space, shared with learned moves: roughly a minute of voice at 11 kHz. The web page settings
 show what is left. At most 40 clips, 512 KB each.
+
+## Eyes and Ears (Optional)
+
+A camera and microphone for the robot, so Sesame Brain's PC can be in another room: a XIAO
+ESP32S3 Sense on the front of the robot, powered from the 5 V rail, with its own small firmware
+in [sesame-head/](sesame-head/README.md). It talks to the PC over Wi-Fi, so nothing changes in
+this firmware.
 
 ## Serial Console
 

@@ -7,6 +7,9 @@ Run from the brain/ folder:
     python -m sesame_brain --internet --city Lyon
     python -m sesame_brain --dry-run             # no robot needed
     python -m sesame_brain --install-clips       # save voice clips on the robot, for when the PC is off
+
+With the robot's eyes and ears (firmware/sesame-head) the PC can be in another
+room: Sesame listens through the robot's microphone and copy-me uses its camera.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import threading
 import time
 
 from . import clips, speech
+from .head import DEFAULT_ADDRESS as DEFAULT_HEAD, Head, find_head
 from .internet import Internet
 from .llm import DEFAULT_MODEL, DEFAULT_OLLAMA_URL, Brain, LLMError, Plan
 from .robot import (COMMANDS, EMOTIONS, MOVE_NAME_RE, WALK_COMMANDS, DryRunRobot,
@@ -38,7 +42,7 @@ HELP = """Type a sentence and Sesame will answer and move. Commands:
   /moves              list the robot's moves (built-in and learned)
   /do <move> [sec]    run a move directly, e.g. /do forward 2
   /face <emotion>     show a face, e.g. /face love
-  /copyme [sec]       Sesame copies your arms through the webcam (Q to stop)
+  /copyme [sec]       Sesame copies your arms through its camera (or the webcam)
   /invent <idea>      make up a new move, e.g. /invent a sleepy stretch
   /forget <move>      delete a learned move from the robot
   /internet on|off    allow Wikipedia and weather lookups
@@ -63,6 +67,13 @@ def parse_args(argv=None):
     p.add_argument("--robot", default=os.environ.get("SESAME_ROBOT", "sesame-robot.local"),
                    help="robot address (default: sesame-robot.local, or 192.168.4.1 on the robot's own Wi-Fi)")
     p.add_argument("--dry-run", action="store_true", help="no robot: print what it would do")
+    p.add_argument("--wait-for-robot", action="store_true", default=_env_flag("SESAME_WAIT"),
+                   help="if the robot is off, wait for it instead of starting without it")
+    p.add_argument("--head", default=os.environ.get("SESAME_HEAD", "auto"),
+                   help="the robot's eyes and ears (firmware/sesame-head): an address, "
+                        f"'auto' (look for {DEFAULT_HEAD}) or 'none'")
+    p.add_argument("--head-key", default=os.environ.get("SESAME_HEAD_KEY", ""),
+                   help="the HEAD_KEY set in the head's firmware, if any")
     p.add_argument("--model", default=os.environ.get("SESAME_MODEL", DEFAULT_MODEL),
                    help=f"Ollama model (default: {DEFAULT_MODEL})")
     p.add_argument("--ollama", default=os.environ.get("OLLAMA_HOST_URL", DEFAULT_OLLAMA_URL),
@@ -91,12 +102,13 @@ def parse_args(argv=None):
                    help="speech recognition model: base.en, small.en (default), medium.en, large-v3")
     g.add_argument("--whisper-device", choices=("auto", "cuda", "cpu"), default="auto",
                    help="run speech recognition on the GPU (cuda) or CPU (default: auto)")
-    g.add_argument("--mic", type=int, default=None, help="microphone number (see --list-mics)")
+    g.add_argument("--mic", type=int, default=None,
+                   help="a microphone on this PC (see --list-mics) instead of the robot's")
     g.add_argument("--list-mics", action="store_true", help="list microphones and exit")
 
-    g = p.add_argument_group("copy me (webcam, needs requirements-camera.txt)")
-    g.add_argument("--camera", type=int, default=int(os.environ.get("SESAME_CAMERA", "0")),
-                   help="webcam number (default: 0)")
+    g = p.add_argument_group("copy me (camera, needs requirements-camera.txt)")
+    g.add_argument("--camera", default=os.environ.get("SESAME_CAMERA"),
+                   help="a webcam number on this PC (default: the robot's camera if it has one, else 0)")
     g.add_argument("--no-camera", action="store_true", help="disable copy-me")
     g.add_argument("--no-mirror", action="store_true",
                    help="copy-me: your left arm moves the robot's left leg (default: like a mirror)")
@@ -129,20 +141,42 @@ def choose_output(args, robot, stop_event):
     return pc
 
 
-def connect_robot(args):
+def connect_robot(args, sleep=time.sleep):
     if args.dry_run:
         print("Dry run: no robot, moves are printed instead.")
         return DryRunRobot()
     robot = Robot(args.robot)
-    try:
-        st = robot.status()
-        print(f"Robot found at {robot.base_url} (firmware {st.get('firmware', 'before 2.0')})")
-        return robot
-    except RobotError as e:
-        print(f"! {e}")
-        print("! Continuing without the robot (dry run). Check that the robot is on and that")
-        print("  this PC is on the same Wi-Fi, or start with --robot 192.168.4.1")
-        return DryRunRobot()
+    waiting = False
+    while True:
+        try:
+            st = robot.status()
+            print(f"Robot found at {robot.base_url} (firmware {st.get('firmware', 'before 2.0')})")
+            return robot
+        except RobotError as e:
+            if args.wait_for_robot:
+                if not waiting:
+                    print(f"Waiting for the robot at {robot.base_url} (switch it on; Ctrl+C to quit)...")
+                    waiting = True
+                sleep(5.0)
+                continue
+            print(f"! {e}")
+            print("! Continuing without the robot (dry run). Check that the robot is on and that")
+            print("  this PC is on the same Wi-Fi, or start with --robot 192.168.4.1")
+            return DryRunRobot()
+
+
+def connect_head(args, robot) -> Head | None:
+    """The robot's eyes and ears, if it has them."""
+    if args.head.lower() == "none" or (args.head == "auto" and isinstance(robot, DryRunRobot)):
+        return None
+    address = DEFAULT_HEAD if args.head == "auto" else args.head
+    # It starts with the robot but takes a few seconds longer to join the Wi-Fi.
+    head = find_head(address, args.head_key, wait_s=30.0 if args.wait_for_robot else 0.0)
+    if head:
+        print(f"The robot's eyes and ears found at {head}: Sesame listens and sees from the robot.")
+    elif args.head != "auto":
+        print(f"! The robot's eyes and ears aren't answering at {address}. Using this PC's microphone and webcam.")
+    return head
 
 
 class Session:
@@ -152,6 +186,7 @@ class Session:
         self.brain = brain
         self.voice_on = not args.no_voice and speech.available()
         self.out = speech.PcSpeaker(args.voice)  # or speech.RobotSpeaker (choose_output)
+        self.head = None  # the robot's eyes and ears (head.py), if it has them
         self.stop_event = threading.Event()
         self.events: queue.Queue = queue.Queue()
         self.listener = None   # voice.HandsFreeListener
@@ -319,11 +354,15 @@ class Session:
             print("   ! copy-me is disabled (--no-camera)")
             return
         from .copyme import CopyMeError, run_copy_me
+        camera = self.args.camera
+        if camera is None:
+            camera = self.head.stream_url() if self.head else 0
         try:
-            run_copy_me(self.robot, seconds=seconds, camera=self.args.camera,
+            run_copy_me(self.robot, seconds=seconds, camera=camera,
                         mirror=not self.args.no_mirror, should_stop=self.stop_event.is_set)
         except CopyMeError as e:
             print(f"   ! {e}")
+            self.say("Oops, I can't see you right now!", "confused")
 
     # -- input -----------------------------------------------------------
 
@@ -333,7 +372,12 @@ class Session:
             print(f"Loading speech recognition ({self.args.whisper_model}; the first time it downloads)...")
             self.transcriber = voice.Transcriber(self.args.whisper_model, self.args.whisper_device)
             print(f"   speech recognition on the {self.transcriber.device.upper()}")
-            self.mic = voice.Microphone(self.args.mic)
+            if self.head and self.args.mic is None:
+                from .head import NetworkMicrophone
+                self.mic = NetworkMicrophone(self.head)
+                print("   listening through the robot's own microphone")
+            else:
+                self.mic = voice.Microphone(self.args.mic)
             self.mic.start()
             self.detector = voice.SpeechDetector()
         except voice.VoiceError as e:
@@ -583,14 +627,22 @@ def main(argv=None) -> int:
         print("\n".join(mics) if mics else "No microphones found (or requirements-voice.txt not installed).")
         return 0
 
-    robot = connect_robot(args)
+    try:
+        robot = connect_robot(args)
+    except KeyboardInterrupt:
+        return 0
     if args.install_clips:
         return install_clips(args, robot)
+    head = connect_head(args, robot)
+    if head and not (args.talk or args.listen):
+        args.listen = True  # the kids are with the robot, not at the keyboard
+        print("Hands-free listening is on: say \"Sesame, ...\" near the robot.")
     camera = not args.no_camera and camera_available()
     brain = Brain(model=args.model, ollama_url=args.ollama,
                   internet=Internet(args.city) if args.internet else None,
                   camera=camera, can_invent=not args.no_invent, age=args.age)
     session = Session(args, robot, brain)
+    session.head = head
     session.out = choose_output(args, robot, session.stop_event)
     session.refresh_moves()
 

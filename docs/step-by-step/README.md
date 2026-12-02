@@ -5,6 +5,18 @@ from its own speaker. It is written for a hand-wired **Lolin S2 Mini** build wit
 PLA and a precision screwdriver set already at home, and a **Windows PC** with an NVIDIA graphics
 card for Sesame Brain.
 
+The PC stays in its own room. The kids only deal with the robot: it hears them with its own
+microphone, sees them with its own camera (for copy-me) and answers from its own speaker. The PC
+does the thinking over the home Wi-Fi.
+
+```
+ Playroom                                          Desk room
+ ┌───────────── robot ──────────────┐             ┌──────── PC ────────┐
+ │ head: camera + microphone        ├── Wi-Fi ───►│ Sesame Brain       │
+ │ main board: motors, face, speaker│◄── Wi-Fi ───┤ (speech, AI model) │
+ └──────────────────────────────────┘             └────────────────────┘
+```
+
 The detailed photo guides stay where they are; this page tells you which one to follow when,
 and adds the extra steps (speaker, firmware 2.2, Sesame Brain).
 
@@ -12,11 +24,11 @@ and adds the extra steps (speaker, firmware 2.2, Sesame Brain).
 |---|---|---|
 | [1. Buy](#1-what-to-buy) | Order the parts | 1 evening |
 | [2. While you wait](#2-while-the-parts-arrive) | Print, install the PC software, try Sesame Brain without a robot | 2-3 evenings (printing runs alone) |
-| [3. Test on the bench](#3-test-the-electronics-on-the-bench) | Flash the board, check the screen and speaker before anything is closed | 1 hour |
+| [3. Test on the bench](#3-test-the-electronics-on-the-bench) | Flash both boards, check the screen, speaker, camera and microphone before anything is closed | 1-2 hours |
 | [4. Wire](#4-wire-it) | Build the harness, add the speaker | 1 session |
 | [5. Assemble and calibrate](#5-assemble-and-calibrate) | Motors, joints, covers | 1-2 sessions |
 | [6. Final firmware and Wi-Fi](#6-final-firmware-and-home-wi-fi) | Flash firmware 2.2, put the robot on your home Wi-Fi | 30 min |
-| [7. Sesame Brain](#7-sesame-brain-on-the-pc) | Chat, voice, jokes, copy-me | 30 min |
+| [7. Sesame Brain](#7-sesame-brain-on-the-pc) | Leave it running on the PC; chat, jokes, copy-me | 30 min |
 | [8. Without the PC](#8-sounds-for-when-the-pc-is-off) | Save voice clips on the robot | 5 min |
 | [9. Every day](#9-every-day-use) | How the family uses it | |
 
@@ -57,6 +69,12 @@ expect ±20%. AliExpress takes 1-4 weeks; Amazon is fast but often sells multipa
 | ☐ | 470 µF capacitor, 10 V or more (optional: stops resets on loud sounds) | 1 | < 1 € |
 | | **Subtotal** | | **≈ 5-15 €** |
 
+### Eyes and ears (camera + microphone on the robot)
+
+| ✓ | Item | Qty | Price |
+|---|---|---|---|
+| ☐ | **Seeed Studio XIAO ESP32S3 Sense**: the *Sense* version, with the camera board, microphone and Wi-Fi antenna (Kubii, Gotronic, Mouser, seeedstudio.com, AliExpress) | 1 | 15-25 € |
+
 ### Optional
 
 | ✓ | Item | Why | Price |
@@ -64,7 +82,6 @@ expect ±20%. AliExpress takes 1-4 weeks; Amazon is fast but often sells multipa
 | ☐ | Bambu Lab 14500 7.4 V 800 mAh battery + its charger | Cordless. Check bambulab.com for EU stock. Without it, run the robot from a USB-C charger (5 V / 3 A) | 20-30 € |
 | ☐ | Resistors 100 kΩ and 33 kΩ | Battery level on the web page, "please charge me" clip, automatic rest when empty | < 1 € (or a 5-10 € assortment) |
 | ☐ | USB-C charger 5 V / 3 A and a good USB-C cable | Tethered power and flashing (you probably have one) | 0-20 € |
-| ☐ | Webcam with a built-in microphone, for the PC | Talking to Sesame by voice, and copy-me (a headset or USB mic also works for voice) | 25-40 € |
 
 ### Tools (only those you don't have)
 
@@ -82,10 +99,10 @@ You already have the printer, PLA and the iFixit set (its PH0/PH00 bits fit the 
 
 ### Totals
 
-| | AliExpress parts | Amazon.fr parts |
+| | AliExpress parts | Amazon.fr / French shops |
 |---|---|---|
-| Robot + speaker, on a USB-C charger | **≈ 55-85 €** | **≈ 105-145 €** |
-| + battery and charger | ≈ 75-115 € | ≈ 125-175 € |
+| Robot + speaker + eyes and ears, on a USB-C charger | **≈ 70-110 €** | **≈ 125-175 €** |
+| + battery and charger | ≈ 90-140 € | ≈ 145-205 € |
 | + tools you don't have | + 55-95 € | + 55-95 € |
 
 **Buying tips:** servos and screen are where AliExpress saves most; wire, screws and tools are
@@ -128,7 +145,7 @@ Follow [brain/README.md, "Setup on Windows"](../../brain/README.md#setup-on-wind
 
 1. Python: `winget install Python.Python.3.12`
 2. Ollama: `winget install Ollama.Ollama`, then `ollama pull gemma3:4b` (3.3 GB, once)
-3. In a terminal in the `brain` folder, for voice input on your RTX 3070 and copy-me:
+3. In a terminal in the `brain` folder, for voice input (Whisper on your RTX 3070) and copy-me:
    ```
    py -m pip install -r requirements-voice.txt
    py -m pip install -r requirements-gpu.txt
@@ -136,7 +153,8 @@ Follow [brain/README.md, "Setup on Windows"](../../brain/README.md#setup-on-wind
    ```
 4. **Try it now, without the robot:** `py -m sesame_brain --dry-run`. Type *"tell me a joke"*
    or `/song about cats`: Sesame answers through the PC speakers and prints the moves it
-   would do. A good first activity with the kids while the parts are on their way.
+   would do. A good first activity with the kids while the parts are on their way (the only
+   time they need the PC).
 
 ---
 
@@ -179,6 +197,16 @@ short wires (or a breadboard). It is much easier to fix things now.
      `vol 40`.
    - The robot's Wi-Fi `Sesame-Controller` appears. Its password scrolls across the screen
      after 30 seconds (or type `wifi` in the Serial Monitor).
+5. **The eyes and ears** (the XIAO ESP32S3 Sense), on its own USB-C cable:
+   - Screw on its little Wi-Fi antenna.
+   - Open `firmware\sesame-head\sesame-head.ino` (no copying needed), put your home Wi-Fi
+     name and password in `head-config.h`.
+   - **Tools:** Board **XIAO_ESP32S3**, **PSRAM: OPI PSRAM**, its COM port (if none: hold
+     **B**, plug in, release **B**). Upload.
+   - On a phone or the PC, open **http://sesame-head.local**: press **Show the camera**, talk
+     and clap to see the microphone level move.
+
+   Details: [firmware/sesame-head/README.md](../../firmware/sesame-head/README.md).
 
 ---
 
@@ -191,7 +219,9 @@ short wires (or a breadboard). It is much easier to fix things now.
    **GND** on the protoboard's 5 V and ground rails, **BCLK / LRC / DIN** on GPIO **7 / 9 / 11**
    with 30 AWG wire. If you bought the 470 µF capacitor, solder it across the amplifier's VIN
    and GND (the stripe is the − side, to GND). Keep the speaker wires away from the servo wires.
-3. **Battery level (optional):** battery + (after the switch) → 100 kΩ → GPIO **3**, and
+3. **Eyes and ears:** two wires from the XIAO's **5V** and **GND** pins to the 5 V and ground
+   rails. Leave them long enough to reach the front of the top cover.
+4. **Battery level (optional):** battery + (after the switch) → 100 kΩ → GPIO **3**, and
    GPIO 3 → 33 kΩ → GND. Then set `#define BATTERY_ADC_PIN 3` in `board-config.h`.
 
 ---
@@ -208,12 +238,18 @@ Follow the [Build Guide](../build-guide/README.md) phases 3 and 4, then **Calibr
    or double-sided foam tape, facing a gap in the shell so the sound can get out (or drill a
    few 2 mm holes in the top cover above it). Hot glue or tape also holds the small amplifier
    board; make sure its pins can't touch anything metal.
-4. **Calibrate with the joints off** (the motor shafts must turn freely): flash
+4. **Fit the eyes and ears** on the front of the top cover, above the face screen:
+   - Camera **tilted up about 25°**: the robot is low, and copy-me needs to see the kids'
+     arms from 1.5-3 m away. Check the picture on `http://sesame-head.local` and adjust.
+   - The microphone hole on the Sense board facing forward, not covered.
+   - Hot glue, foam tape or a small printed holder. The wires and antenna cable go through a
+     small hole in the cover; stick the flat antenna inside the cover.
+5. **Calibrate with the joints off** (the motor shafts must turn freely): flash
    `firmware/debugging-firmware/sesame-motor-tester.ino` and follow
    [motor-testing/README.md](../../motor-testing/README.md): test each motor, then `REST` and
    `STAND` to fit the hip and leg joints at the right angles. Screw them on only when Rest and
    Stand both look right.
-5. Route the wires in the channels underneath, zip-tie them into two bundles, close the top
+6. Route the wires in the channels underneath, zip-tie them into two bundles, close the top
    and bottom covers.
 
 ---
@@ -240,17 +276,24 @@ Later firmware updates can go over Wi-Fi: in Arduino IDE, **Tools → Port** sho
 
 ## 7. Sesame Brain on the PC
 
-1. Open `brain\start.bat` in Notepad and set what you want (the defaults are fine):
+1. Open `brain\start.bat` in Notepad. The defaults are fine; you may want:
    - `SESAME_ROBOT=sesame-robot.local` (or the robot's IP address)
-   - `SESAME_LISTEN=1` for hands-free ("Sesame, do a dance!"), or `SESAME_TALK=1` for
-     push-to-talk (press Enter, then speak)
    - `SESAME_AGE=7` for the kids' age, `SESAME_INTERNET=0` / `1` for Wikipedia and weather
-2. Double-click `start.bat`. You should see *"Robot found"* and *"Sesame talks through the
-   robot's own speaker"*.
-3. Try: *"Hello Sesame!"*, *"tell me a joke"*, *"sing a song about dinosaurs"*,
-   *"do a push-up"*, *"copy me"* (webcam), *"invent a new dance"*. Typing `/help` lists the
-   commands. Saying or typing **stop** always stops the robot.
-4. `/volume 50` sets the robot's volume.
+   - `SESAME_WAIT=1` (already set): if the robot is off, Sesame Brain waits for it
+2. Double-click `start.bat`. You should see *"Robot found"*, *"The robot's eyes and ears
+   found"*, *"Sesame talks through the robot's own speaker"* and *"Hands-free listening is on"*.
+3. **Make it run by itself:**
+   - Win+R, type `shell:startup`, Enter, and put a shortcut to `start.bat` in that folder:
+     it starts when you log in.
+   - Settings > System > Power: **sleep: Never** (the screen may still turn off). A sleeping
+     PC doesn't answer.
+4. **Go to the robot** and try: *"Sesame, hello!"*, *"Sesame, tell me a joke"*, *"Sesame,
+   sing a song about dinosaurs"*, *"Sesame, do a push-up"*, *"Sesame, copy me"* (stand 2-3 m in
+   front of it and raise your arms), *"Sesame, invent a new dance"*. After Sesame answers, you
+   can reply without saying "Sesame" for a few seconds. **"Stop"** always stops it.
+5. `/volume 50` (typed on the PC) or the web page slider sets the robot's volume.
+
+When the robot is switched off, Sesame Brain keeps running and reconnects when it comes back.
 
 ---
 
@@ -279,11 +322,12 @@ You can also upload any WAV file from the web page: **Settings → Speaker → S
 
 ## 9. Every day use
 
-| | PC on, Sesame Brain running | PC off |
+| | PC on (in the desk room), Sesame Brain running | PC off |
 |---|---|---|
-| Control | Talk or type to Sesame | Web page on a phone or tablet |
+| Control | Talk to the robot: "Sesame, ..." | Web page on a phone or tablet |
 | Moves | Asks for any move or invents new ones | All tricks and learned moves, the D-pad to walk |
 | Voice | Full conversation, jokes, songs, stories, from the robot | Saved clips: with tricks and from the **Sounds** buttons |
+| Copy-me | Through the robot's camera | No |
 | Noises | Joke drum, giggles, songs | Robot noises with tricks and from the **Sounds** buttons |
 
 - **Off switch:** the rocker switch (battery), or unplug the USB-C charger.
@@ -306,6 +350,9 @@ You can also upload any WAV file from the web page: **Settings → Speaker → S
 | `sesame-robot.local` not found | Use the IP address shown on the robot's screen (`--robot 192.168.1.42` or in `start.bat`), or install Bonjour on Windows |
 | "Not enough room" when saving clips | Delete clips you don't use (`/clips`, `/clip delete ...`). Check the partition scheme is "Default 4MB with spiffs" |
 | Sesame Brain answers but the robot doesn't move | Robot and PC on the same Wi-Fi? `/status` shows what the robot is doing |
+| Sesame doesn't hear the kids | Is the PC awake and Sesame Brain running? Watch the level meter on `http://sesame-head.local`; raise `MIC_GAIN` in `head-config.h`; talk within about 2 m |
+| "using this PC's microphone" at start-up | The head wasn't found: same Wi-Fi? Antenna fitted? Put its IP address in `start.bat`: `set SESAME_HEAD=192.168.1.43` |
+| Copy-me doesn't see the arms | Tilt the camera up more, stand 2-3 m away, good light |
 | A leg is a bit off | Settings → Calibration on the web page |
 
 More: [firmware/README.md](../../firmware/README.md) (all robot features and the API) and

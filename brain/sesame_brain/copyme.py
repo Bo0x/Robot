@@ -175,10 +175,28 @@ def elevations_from_landmarks(lms, aspect: float):
     return out[0], out[1]
 
 
-def run_copy_me(robot, seconds: float = 60.0, camera: int = 0, mirror: bool = True,
+def open_camera(cv2, camera):
+    """A webcam on this PC (a number) or the robot's own camera (an http:// address)."""
+    if isinstance(camera, str) and camera.startswith("http"):
+        from .head import CameraStream
+        cap = CameraStream(camera, cv2)
+        if not cap.isOpened():
+            raise CopyMeError(f"cannot see through the robot's camera ({cap.error})")
+        return cap
+    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(int(camera), backend)
+    if not cap.isOpened():
+        raise CopyMeError(f"cannot open webcam {camera}. Is it plugged in, and not used by another app?")
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    return cap
+
+
+def run_copy_me(robot, seconds: float = 60.0, camera: int | str = 0, mirror: bool = True,
                 show: bool = True, should_stop=None, log=print) -> None:
-    """Copy the person in front of the webcam until time runs out, Q/Esc is
-    pressed in the preview window, or should_stop() returns True."""
+    """Copy the person in front of the camera until time runs out, Q/Esc is
+    pressed in the preview window, or should_stop() returns True.
+    camera: a webcam number, or the robot's camera stream address (head.py)."""
     try:
         import cv2
         import mediapipe as mp
@@ -187,12 +205,7 @@ def run_copy_me(robot, seconds: float = 60.0, camera: int = 0, mirror: bool = Tr
     from .robot import RobotError
 
     model = ensure_model(log)
-    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-    cap = cv2.VideoCapture(camera, backend)
-    if not cap.isOpened():
-        raise CopyMeError(f"cannot open webcam {camera}. Is it plugged in, and not used by another app?")
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap = open_camera(cv2, camera)
 
     vision = mp.tasks.vision
     options = vision.PoseLandmarkerOptions(
@@ -225,6 +238,8 @@ def run_copy_me(robot, seconds: float = 60.0, camera: int = 0, mirror: bool = Tr
                     break
                 ok, frame = cap.read()
                 if not ok:
+                    if getattr(cap, "error", None) is not None:
+                        raise CopyMeError(f"lost the robot's camera ({cap.error})")
                     time.sleep(0.05)
                     continue
                 h, w = frame.shape[:2]

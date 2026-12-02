@@ -133,8 +133,9 @@ A local AI companion that runs on your PC (Ollama, no cloud account) and talks t
 *   **Chat and move:** type or speak, and Sesame answers, shows emotions and does its tricks.
 *   **Jokes, riddles, songs and stories:** funny and kid-friendly, with a safety filter on everything it says.
 *   **Talks from the robot itself:** with an optional small speaker (about 10 €) added to the robot. With the PC off, the robot still has its own noises and voice clips saved on it.
-*   **Voice input:** push-to-talk or hands-free ("Sesame, do a dance!") with Whisper on the PC.
-*   **Copy me:** the webcam follows your arms and Sesame copies them with its front legs.
+*   **Voice input:** hands-free ("Sesame, do a dance!") through a microphone on the robot, with Whisper on the PC.
+*   **Copy me:** a camera on the robot follows your arms and Sesame copies them with its front legs.
+*   **The PC can be in another room:** an optional camera + microphone board on the robot ([Sesame Head](firmware/sesame-head/README.md)) means the kids only play with the robot.
 *   **Invents moves:** makes up new moves from safe poses and saves them on the robot.
 *   **Optional internet:** Wikipedia and weather lookups, off unless you turn them on.
 

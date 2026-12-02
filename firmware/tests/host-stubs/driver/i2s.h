@@ -2,9 +2,9 @@
 #pragma once
 #include <Arduino.h>
 typedef enum { I2S_NUM_0 = 0 } i2s_port_t;
-typedef enum { I2S_MODE_MASTER = 1, I2S_MODE_TX = 4 } i2s_mode_t;
+typedef enum { I2S_MODE_MASTER = 1, I2S_MODE_TX = 4, I2S_MODE_RX = 8, I2S_MODE_PDM = 64 } i2s_mode_t;
 typedef enum { I2S_BITS_PER_SAMPLE_16BIT = 16 } i2s_bits_per_sample_t;
-typedef enum { I2S_CHANNEL_FMT_RIGHT_LEFT = 0 } i2s_channel_fmt_t;
+typedef enum { I2S_CHANNEL_FMT_RIGHT_LEFT = 0, I2S_CHANNEL_FMT_ONLY_LEFT = 4 } i2s_channel_fmt_t;
 typedef enum { I2S_COMM_FORMAT_STAND_I2S = 1 } i2s_comm_format_t;
 typedef enum { I2S_CHANNEL_MONO = 1, I2S_CHANNEL_STEREO = 2 } i2s_channel_t;
 #define I2S_PIN_NO_CHANGE (-1)
@@ -32,3 +32,4 @@ esp_err_t i2s_set_pin(i2s_port_t, const i2s_pin_config_t*);
 esp_err_t i2s_set_clk(i2s_port_t, uint32_t, uint32_t, i2s_channel_t);
 esp_err_t i2s_write(i2s_port_t, const void*, size_t, size_t*, TickType_t);
 esp_err_t i2s_zero_dma_buffer(i2s_port_t);
+esp_err_t i2s_read(i2s_port_t, void*, size_t, size_t*, TickType_t);

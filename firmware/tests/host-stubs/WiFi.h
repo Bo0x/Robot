@@ -11,6 +11,8 @@ class WiFiClass {
   bool mode(wifi_mode_t);
   wifi_mode_t getMode();
   bool setHostname(const char*);
+  bool setSleep(bool);
+  bool setAutoReconnect(bool);
   wl_status_t begin(const char* ssid, const char* pass);
   wl_status_t status();
   bool disconnect(bool wifioff = false);
@@ -28,10 +30,12 @@ class WiFiClass {
 };
 extern WiFiClass WiFi;
 
-class WiFiClient {
+class WiFiClient : public Print {
  public:
   int available();
+  int read();
   int read(uint8_t* buf, size_t size);
+  size_t write(const uint8_t* buf, size_t size);
   uint8_t connected();
   void stop();
   int setNoDelay(bool);

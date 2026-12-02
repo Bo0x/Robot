@@ -22,8 +22,12 @@ What it can do:
 - **Jokes, riddles, songs and stories**: funny, silly and always kid-friendly.
 - **Talks from the robot itself**: with a small speaker added to the robot (about 10 €, see below),
   and keeps a few phrases, jokes and noises on the robot for when the PC is off.
-- **Voice input**: press Enter and talk, or hands-free with "Sesame, ...". Whisper runs on your PC.
-- **Copy me**: the PC's webcam follows your arms, and Sesame copies them with its front legs.
+- **Voice input**: hands-free with "Sesame, ...", through the robot's own microphone (or one on
+  the PC). Whisper runs on your PC.
+- **Copy me**: the robot's camera (or the PC's webcam) follows your arms, and Sesame copies them
+  with its front legs.
+- **The PC can be in another room**: with the robot's eyes and ears (a 15-25 € camera +
+  microphone board on the robot), the kids play where the robot is.
 - **Invent moves**: "make up a move" creates a new move from safe poses, saves it on the
   robot, and Sesame remembers it from then on (up to 16).
 - **Internet (optional, off by default)**: look things up on Wikipedia and check the weather.
@@ -136,12 +140,41 @@ buttons, and with the tricks). While chatting:
   that trick, or anything else (`/clip bedtime Time for bed, sleepyhead!`) for a button.
 - `/clip delete bedtime` removes one; `/sound giggle` plays a noise or clip on the robot.
 
+## The PC in another room: the robot's eyes and ears
+
+With the **Sesame Head** on the robot (a XIAO ESP32S3 Sense: camera, microphone and Wi-Fi in
+21×17 mm; parts, flashing and mounting in
+[firmware/sesame-head/README.md](../firmware/sesame-head/README.md)), the kids never need to
+come near the PC:
+
+- Sesame listens through **the robot's microphone**. Hands-free listening turns on by itself:
+  *"Sesame, tell me a joke!"*
+- **Copy-me** uses the robot's camera.
+- It answers from the robot's speaker.
+
+Sesame Brain finds the head at `sesame-head.local` when it starts. With `SESAME_WAIT=1` (the
+default in `start.bat`), it waits for the robot if it is switched off. It then keeps running:
+when the robot is switched off and on again, it reconnects by itself.
+
+**Leave it running on the PC:**
+1. Press Win+R, type `shell:startup`, Enter. Put a shortcut to `start.bat` in that folder: Sesame
+   Brain then starts when you log in.
+2. Windows Settings > System > Power: set "Make my device sleep after" to **Never** (at least
+   when plugged in), or the PC goes to sleep and Sesame stops answering. The screen can still
+   turn off.
+3. Optional, so it survives a reboot without anyone logging in: Settings > Accounts > Sign-in
+   options, automatic sign-in (only if the PC is in a safe place).
+
+When the PC is off, the robot still has its noises and saved phrases
+([When the PC is off](#when-the-pc-is-off)).
+
 ## Talking to Sesame
 
 **Push-to-talk** (`--talk`, or `SESAME_TALK=1` in `start.bat`): press Enter on an empty line,
 speak, then stop. Recording ends by itself when you pause. Typing still works.
 
-**Hands-free** (`--listen`, or `SESAME_LISTEN=1`): Sesame listens all the time. Start with its
+**Hands-free** (`--listen`, or `SESAME_LISTEN=1`; on by itself with the robot's microphone):
+Sesame listens all the time. Start with its
 name: *"Sesame, do a push-up!"*. Saying just *"Sesame"* makes it answer "Yes?". Right after it
 answers, you can reply without its name for a few seconds (15 seconds after a question or a
 riddle), so a real conversation works without repeating "Sesame" each time.
@@ -153,15 +186,19 @@ Speech recognition uses Whisper (`small.en`, downloaded once, about 500 MB) on t
 card if `requirements-gpu.txt` is installed, else on the processor. For kids' voices,
 `--whisper-model medium.en` is more accurate (1.5 GB, still fast on an RTX 3070). The
 microphone isn't recorded while Sesame speaks, so it doesn't answer itself. No audio leaves
-the PC.
+your home network.
 
-Microphone problems: `py -m sesame_brain --list-mics`, then `--mic 3`. Check that the mic is
-allowed in Windows Settings > Privacy & security > Microphone.
+Microphone problems: with the robot's microphone, check the level meter on
+`http://sesame-head.local` and `MIC_GAIN` ([head README](../firmware/sesame-head/README.md)).
+With a PC microphone: `py -m sesame_brain --list-mics`, then `--mic 3` (this also makes Sesame
+Brain use the PC's microphone instead of the robot's), and check that the mic is allowed in
+Windows Settings > Privacy & security > Microphone.
 
 ## Copy me
 
-Say or type *"copy me"* (or `/copyme`). A window shows the webcam. Stand back so your arms and
-shoulders are in the picture:
+Say or type *"copy me"* (or `/copyme`). Sesame watches through the robot's camera if it has
+one, or else the PC's webcam (a window on the PC shows what it sees). Stand back (2-3 m from the
+robot's camera) so your arms and shoulders are in the picture:
 
 - **Raise one arm**: Sesame shifts onto three legs and lifts the matching front leg, as high as your arm.
 - **Raise both arms**: Sesame sits up and lifts both front legs.
@@ -222,6 +259,9 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 |---|---|---|
 | `--robot ADDRESS` | `sesame-robot.local` | Also `SESAME_ROBOT` |
 | `--dry-run` | off | Work without a robot |
+| `--wait-for-robot` | off (on in `start.bat`) | Wait for the robot if it is off, instead of starting without it (`SESAME_WAIT`) |
+| `--head ADDRESS\|auto\|none` | `auto` | The robot's eyes and ears: `auto` looks for `sesame-head.local` (`SESAME_HEAD`) |
+| `--head-key KEY` | | The head's `HEAD_KEY`, if set (`SESAME_HEAD_KEY`) |
 | `--model NAME` | `gemma3:4b` | Any Ollama model. Bigger is smarter but slower |
 | `--no-voice` | voice on | Don't speak replies |
 | `--speaker auto\|robot\|pc` | `auto` | Where the voice comes from (`SESAME_SPEAKER`) |
@@ -232,7 +272,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `--whisper-model NAME` | `small.en` | `base.en` (fastest), `small.en`, `medium.en`, `large-v3` |
 | `--whisper-device` | `auto` | `cuda` (graphics card) or `cpu` |
 | `--list-mics` / `--mic N` | default mic | |
-| `--camera N` / `--no-camera` / `--no-mirror` | webcam 0 | Copy-me settings |
+| `--camera N` / `--no-camera` / `--no-mirror` | the robot's camera, else webcam 0 | Copy-me settings (`--camera N` uses a PC webcam) |
 | `--internet` / `--city TOWN` | off | Lookups (`SESAME_INTERNET`, `SESAME_CITY`) |
 | `--no-invent` | inventing on | Don't let Sesame make up moves |
 | `--age N` | `7` | About how old the children are (`SESAME_AGE`) |
@@ -265,6 +305,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `sesame_brain/voice.py` | Microphone, speech detection, Whisper, wake word |
 | `sesame_brain/copyme.py` | Webcam pose tracking and the arms-to-legs mapping |
 | `sesame_brain/internet.py` | Wikipedia and weather lookups |
+| `sesame_brain/head.py` | The robot's microphone and camera over Wi-Fi |
 | `sesame_brain/speech.py` | Speaks, sings and plays jingles, on the PC or the robot's speaker |
 | `sesame_brain/clips.py` | Voice clips saved on the robot, for when the PC is off |
 | `sesame_brain/jokes.py` | The joke and riddle book |
@@ -276,4 +317,4 @@ Chatting uses only Python's standard library; the `requirements-*.txt` files are
 
 ## Coming next
 
-1. Camera on the robot (XIAO ESP32S3 Sense): "come here", "follow me", "what do you see?".
+1. More with the robot's camera: "come here", "follow me", "what do you see?".
