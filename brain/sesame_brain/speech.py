@@ -1,7 +1,9 @@
-"""Speaking, singing and little sound effects through the PC's speakers.
+"""Speaking, singing and little sound effects.
 
-This is a stand-in until the robot has its own speaker. On Windows it uses the
-built-in offline voices, so nothing needs to be installed.
+Sound comes out of the PC's speakers, or, when the robot has a speaker
+(firmware/README.md, "Speaker"), it is rendered to a WAV file here and sent to
+the robot (RobotSpeaker). On Windows it uses the built-in offline voices, so
+nothing needs to be installed.
 
 Singing: the Windows voice can change its pitch word by word, so each word of
 a lyric line gets the next note of a short tune. It sounds like a cheerful
@@ -19,6 +21,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import wave
 from xml.sax.saxutils import escape
 
@@ -36,6 +39,30 @@ _PS_XML_SCRIPT = (
     "if ($env:SESAME_VOICE) { foreach ($t in $v.GetVoices()) {"
     " if ($t.GetDescription().StartsWith($env:SESAME_VOICE)) { $v.Voice = $t; break } } };"
     "[void]$v.Speak($env:SESAME_SAY, 8)"  # 8 = the text is SAPI XML
+)
+
+# The same two, but into a WAV file (22 kHz, 16-bit, mono) for the robot's speaker.
+_PS_RENDER = (
+    "Add-Type -AssemblyName System.Speech;"
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+    "if ($env:SESAME_VOICE) { $s.SelectVoice($env:SESAME_VOICE) };"
+    "$s.Rate = 1;"
+    "$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(22050,"
+    " [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono);"
+    "$s.SetOutputToWaveFile($env:SESAME_OUT, $f);"
+    "$s.Speak($env:SESAME_SAY);"
+    "$s.Dispose()"
+)
+_PS_XML_RENDER = (
+    "$v = New-Object -ComObject SAPI.SpVoice;"
+    "if ($env:SESAME_VOICE) { foreach ($t in $v.GetVoices()) {"
+    " if ($t.GetDescription().StartsWith($env:SESAME_VOICE)) { $v.Voice = $t; break } } };"
+    "$fmt = New-Object -ComObject SAPI.SpAudioFormat; $fmt.Type = 22;"  # 22 kHz 16-bit mono
+    "$fs = New-Object -ComObject SAPI.SpFileStream; $fs.Format = $fmt;"
+    "$fs.Open($env:SESAME_OUT, 3, $false);"
+    "$v.AudioOutputStream = $fs;"
+    "[void]$v.Speak($env:SESAME_SAY, 8);"
+    "$fs.Close()"
 )
 
 _PS_LIST_VOICES = (
@@ -204,6 +231,179 @@ def play_sound(name: str) -> None:
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
+
+
+# ---------------------------------------------------------------------------
+# Rendering to WAV (for the robot's speaker)
+# ---------------------------------------------------------------------------
+
+def _render_powershell(script: str, text: str, voice: str | None) -> bytes | None:
+    fd, path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        env = dict(os.environ, SESAME_SAY=text, SESAME_VOICE=voice or "", SESAME_OUT=path)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=env, check=False, timeout=120,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        with open(path, "rb") as f:
+            data = f.read()
+        return data if len(data) > 44 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _render_espeak(text: str, *args: str) -> bytes | None:
+    fd, path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        subprocess.run(["espeak", *args, "-w", path, "--", text], check=False, timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(path, "rb") as f:
+            data = f.read()
+        return data if len(data) > 44 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def concat_wavs(parts: list) -> bytes | None:
+    """Join WAV files with the same format (others are skipped) into one."""
+    frames, params = [], None
+    for data in parts:
+        if not data:
+            continue
+        try:
+            with wave.open(io.BytesIO(data)) as w:
+                p = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+                if params is None:
+                    params = p
+                if p == params:
+                    frames.append(w.readframes(w.getnframes()))
+        except (wave.Error, EOFError):
+            continue
+    if params is None:
+        return None
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(params[0])
+        w.setsampwidth(params[1])
+        w.setframerate(params[2])
+        w.writeframes(b"".join(frames))
+    return buf.getvalue()
+
+
+def render_speech(text: str, voice: str | None = None) -> bytes | None:
+    if not text:
+        return None
+    if sys.platform == "win32":
+        return _render_powershell(_PS_RENDER, text, voice)
+    if shutil.which("espeak"):
+        return _render_espeak(text)
+    return None
+
+
+def render_song(lines: list[str], tune: str = "happy", voice: str | None = None) -> bytes | None:
+    """The whole song with its jingles, as one WAV."""
+    if not lines:
+        return None
+    if sys.platform == "win32":
+        song = _render_powershell(_PS_XML_RENDER, song_xml(lines, tune), voice)
+    elif shutil.which("espeak"):
+        rate, notes, _gap = TUNES.get(tune, TUNES["happy"])
+        song = concat_wavs([_render_espeak(line, "-p", str(50 + 4 * notes[(2 * i) % len(notes)]),
+                                           "-s", str(165 + 10 * rate)) for i, line in enumerate(lines)])
+    else:
+        song = None
+    if song is None:
+        return None
+    return concat_wavs([jingle("song_intro"), song, jingle("song_outro")])
+
+
+def render_laugh(voice: str | None = None, rng=random) -> bytes | None:
+    text = rng.choice(LAUGHS)
+    if sys.platform == "win32":
+        xml = f'<pitch absmiddle="8"><rate absspeed="3">{escape(text)}</rate></pitch>'
+        return _render_powershell(_PS_XML_RENDER, xml, voice)
+    if shutil.which("espeak"):
+        return _render_espeak(text, "-p", "90", "-s", "200")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Where the sound comes out
+# ---------------------------------------------------------------------------
+
+class PcSpeaker:
+    """The PC's own speakers."""
+    name = "the PC speakers"
+
+    def __init__(self, voice: str | None = None):
+        self.voice = voice
+
+    def speak(self, text: str) -> None:
+        speak(text, self.voice)
+
+    def sing(self, lines: list[str], tune: str) -> None:
+        play_sound("song_intro")
+        sing(lines, tune, self.voice)
+        play_sound("song_outro")
+
+    def laugh(self) -> None:
+        laugh(self.voice)
+
+    def sound(self, name: str) -> None:
+        play_sound(name)
+
+
+class RobotSpeaker:
+    """The robot's own speaker: sound is rendered here and streamed to it.
+    If that fails, the PC speakers take over so nothing is lost."""
+
+    name = "the robot's speaker"
+
+    def __init__(self, robot, voice: str | None = None, stop_event=None, fallback=None, log=print):
+        self.robot = robot
+        self.voice = voice
+        self.stop_event = stop_event
+        self.fallback = fallback or PcSpeaker(voice)
+        self.log = log
+        self._warned = False
+
+    def _play(self, data: bytes | None, fallback) -> None:
+        from .robot import RobotError
+        if data is None:
+            fallback()
+            return
+        try:
+            self.robot.play_wav(data, self.stop_event)
+        except RobotError as e:
+            if not self._warned:
+                self.log(f"   ! {e}; using the PC speakers")
+                self._warned = True
+            fallback()
+
+    def speak(self, text: str) -> None:
+        self._play(render_speech(text, self.voice), lambda: self.fallback.speak(text))
+
+    def sing(self, lines: list[str], tune: str) -> None:
+        self._play(render_song(lines, tune, self.voice), lambda: self.fallback.sing(lines, tune))
+
+    def laugh(self) -> None:
+        self._play(render_laugh(self.voice), self.fallback.laugh)
+
+    def sound(self, name: str) -> None:
+        self._play(jingle(name), lambda: self.fallback.sound(name))
 
 
 def list_voices() -> list[str]:

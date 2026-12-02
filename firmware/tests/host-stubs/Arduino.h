@@ -87,6 +87,7 @@ class Print {
   template <typename T> size_t println(const T& v) { return print(v); }
   size_t println(double v, int d) { return print(v, d); }
   size_t println();
+  size_t printf(const char*, ...) __attribute__((format(printf, 2, 3)));
 };
 
 class HardwareSerial : public Print {
@@ -102,3 +103,33 @@ class EspClass {
   uint64_t getEfuseMac();
 };
 extern EspClass ESP;
+
+// FreeRTOS (as bundled with Arduino-ESP32)
+typedef int BaseType_t;
+typedef unsigned int UBaseType_t;
+typedef uint32_t TickType_t;
+typedef void* TaskHandle_t;
+typedef void* QueueHandle_t;
+typedef void (*TaskFunction_t)(void*);
+#define pdTRUE 1
+#define pdFALSE 0
+#define pdPASS 1
+#define portMAX_DELAY 0xFFFFFFFFu
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+BaseType_t xTaskCreate(TaskFunction_t, const char*, uint32_t, void*, UBaseType_t, TaskHandle_t*);
+void vTaskDelay(TickType_t);
+QueueHandle_t xQueueCreate(UBaseType_t, UBaseType_t);
+BaseType_t xQueueSend(QueueHandle_t, const void*, TickType_t);
+BaseType_t xQueueReceive(QueueHandle_t, void*, TickType_t);
+BaseType_t xQueueReset(QueueHandle_t);
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t);
+typedef int esp_err_t;
+#define ESP_OK 0
+
+// GPIO
+#define HIGH 1
+#define LOW 0
+#define OUTPUT 1
+#define INPUT 0
+void pinMode(uint8_t, uint8_t);
+void digitalWrite(uint8_t, uint8_t);

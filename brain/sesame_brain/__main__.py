@@ -41,7 +41,8 @@ HELP = """Type a sentence and Sesame will answer and move. Commands:
   /invent <idea>      make up a new move, e.g. /invent a sleepy stretch
   /forget <move>      delete a learned move from the robot
   /internet on|off    allow Wikipedia and weather lookups
-  /stop               stop moving
+  /volume <0-100>     the robot speaker's volume
+  /stop               stop moving (and talking)
   /status             show the robot's status
   /reset              forget the conversation
   /quit               leave (Ctrl+C also stops the robot)"""
@@ -61,8 +62,11 @@ def parse_args(argv=None):
     p.add_argument("--ollama", default=os.environ.get("OLLAMA_HOST_URL", DEFAULT_OLLAMA_URL),
                    help=f"Ollama address (default: {DEFAULT_OLLAMA_URL})")
 
-    g = p.add_argument_group("speaking (PC speakers)")
+    g = p.add_argument_group("speaking")
     g.add_argument("--no-voice", action="store_true", help="don't speak replies out loud")
+    g.add_argument("--speaker", choices=("auto", "robot", "pc"),
+                   default=os.environ.get("SESAME_SPEAKER", "auto"),
+                   help="where Sesame's voice comes from (default: auto = the robot if it has a speaker)")
     g.add_argument("--voice", default=os.environ.get("SESAME_VOICE"),
                    help="Windows voice name to use (see --list-voices)")
     g.add_argument("--list-voices", action="store_true", help="list installed Windows voices and exit")
@@ -104,6 +108,18 @@ def camera_available() -> bool:
     return all(importlib.util.find_spec(m) is not None for m in ("cv2", "mediapipe"))
 
 
+def choose_output(args, robot, stop_event):
+    pc = speech.PcSpeaker(args.voice)
+    if args.no_voice or args.speaker == "pc":
+        return pc
+    if robot.speaker_info():
+        print("Sesame talks through the robot's own speaker.")
+        return speech.RobotSpeaker(robot, args.voice, stop_event, pc)
+    if args.speaker == "robot":
+        print("! The robot has no speaker (see firmware/README.md, \"Speaker\"). Using the PC speakers.")
+    return pc
+
+
 def connect_robot(args):
     if args.dry_run:
         print("Dry run: no robot, moves are printed instead.")
@@ -126,6 +142,7 @@ class Session:
         self.robot = robot
         self.brain = brain
         self.voice_on = not args.no_voice and speech.available()
+        self.out = speech.PcSpeaker(args.voice)  # or speech.RobotSpeaker (choose_output)
         self.stop_event = threading.Event()
         self.events: queue.Queue = queue.Queue()
         self.listener = None   # voice.HandsFreeListener
@@ -167,7 +184,7 @@ class Session:
         self.safe(self.robot.face, "talk_" + emotion)
         if self.voice_on:
             with self.audio():
-                speech.speak(text, self.args.voice)
+                self.out.speak(text)
         else:
             time.sleep(min(3.0, 0.3 + 0.25 * len(text.split())))
 
@@ -223,9 +240,9 @@ class Session:
         self.say(plan.punchline, "excited")
         if self.voice_on:
             with self.audio():
-                speech.play_sound("rimshot")
+                self.out.sound("rimshot")
                 if random.random() < 0.5:
-                    speech.laugh(self.args.voice)
+                    self.out.laugh()
 
     def sing(self, plan: Plan) -> None:
         """Dance (looping the plan's moves) while singing, then do the rest."""
@@ -257,9 +274,7 @@ class Session:
         try:
             if self.voice_on:
                 with self.audio():
-                    speech.play_sound("song_intro")
-                    speech.sing(plan.lyrics, plan.tune, self.args.voice)
-                    speech.play_sound("song_outro")
+                    self.out.sing(plan.lyrics, plan.tune)
             else:
                 self.wait(0.5 * len(plan.lyrics))
         finally:
@@ -471,6 +486,14 @@ class Session:
                 on = rest[0].lower() == "on"
                 self.brain.internet = Internet(self.args.city) if on else None
             print("Internet lookups are " + ("ON (Wikipedia, weather)" if self.brain.internet else "OFF"))
+        elif cmd == "volume":
+            if not isinstance(self.out, speech.RobotSpeaker):
+                print("Volume works for the robot's speaker; use the PC's volume for the PC speakers.")
+            elif rest and rest[0].isdigit():
+                self.safe(self.robot.set_volume, int(rest[0]))
+                self.out.speak("Is this loud enough?")
+            else:
+                print("Usage: /volume 0-100")
         elif cmd == "stop":
             self.safe(self.robot.command, "stop")
         elif cmd == "status":
@@ -503,6 +526,7 @@ def main(argv=None) -> int:
                   internet=Internet(args.city) if args.internet else None,
                   camera=camera, can_invent=not args.no_invent, age=args.age)
     session = Session(args, robot, brain)
+    session.out = choose_output(args, robot, session.stop_event)
     session.refresh_moves()
 
     print(f"Loading {args.model} in Ollama (the first time can take a minute)...")

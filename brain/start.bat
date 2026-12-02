@@ -17,6 +17,9 @@ set SESAME_CITY=
 rem About how old the children are (Sesame picks easier or harder words).
 set SESAME_AGE=7
 
+rem Where Sesame's voice comes from: auto (the robot if it has a speaker), robot or pc.
+set SESAME_SPEAKER=auto
+
 cd /d "%~dp0"
 where py >nul 2>nul
 if %errorlevel%==0 (

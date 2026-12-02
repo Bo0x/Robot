@@ -130,6 +130,7 @@ The Companion App works with robots running the latest firmware with network mod
 A local AI companion that runs on your PC (Ollama, no cloud account) and talks to the robot over Wi-Fi:
 *   **Chat and move:** type or speak, and Sesame answers, shows emotions and does its tricks.
 *   **Jokes, riddles, songs and stories:** funny and kid-friendly, with a safety filter on everything it says.
+*   **Talks from the robot itself:** with an optional small speaker (about 10 €) added to the robot.
 *   **Voice input:** push-to-talk or hands-free ("Sesame, do a dance!") with Whisper on the PC.
 *   **Copy me:** the webcam follows your arms and Sesame copies them with its front legs.
 *   **Invents moves:** makes up new moves from safe poses and saves them on the robot.
@@ -138,7 +139,7 @@ A local AI companion that runs on your PC (Ollama, no cloud account) and talks t
 [**> Go to Sesame Brain**](brain/README.md)
 
 ### Firmware
-The ESP32 firmware (`sesame-firmware-main.ino`) handles the kinematics, face display, and WiFi control interface. Firmware 2.0 adds non-blocking motion (Stop always works), custom moves uploaded as JSON, steerable walking, joint control, saved settings and calibration, firmware updates over Wi-Fi and optional battery monitoring.
+The ESP32 firmware (`sesame-firmware-main.ino`) handles the kinematics, face display, and WiFi control interface. Firmware 2.0 adds non-blocking motion (Stop always works), custom moves uploaded as JSON, steerable walking, joint control, saved settings and calibration, firmware updates over Wi-Fi and optional battery monitoring; 2.1 adds an optional speaker.
 *   **Web UI:** Control the robot from your phone via the built-in Access Point.
 *   **Custom Faces:** Add your own bitmaps (guide in firmware docs).
 

@@ -475,6 +475,14 @@ const char index_html[] PROGMEM = R"rawliteral(
         </label>
       </div>
 
+      <div class="settings-section" id="speakerSection" style="display:none;">
+        <h4>Speaker</h4>
+        <label>Volume: <span id="volumeValue">60</span></label>
+        <input type="range" id="volume" min="0" max="100" value="60"
+               oninput="document.getElementById('volumeValue').textContent = this.value">
+        <button class="btn-pose" style="margin-top:8px;" onclick="testSpeaker()">Test speaker</button>
+      </div>
+
       <div class="settings-section">
         <h4>Calibration (subtrim, degrees)</h4>
         <div style="font-size:12px; color:#aaa; margin-bottom:8px;">If a leg isn't straight in Stand, nudge its motor here. Saved on the robot.</div>
@@ -782,6 +790,9 @@ function openSettings() {
     document.getElementById('motorCurrentDelay').value = data.motorCurrentDelay ?? 20;
     document.getElementById('motorSpeed').value = data.motorSpeed || 'fast';
     document.getElementById('relaxAtRest').checked = data.relaxAtRest !== false;
+    document.getElementById('speakerSection').style.display = data.speaker ? 'block' : 'none';
+    document.getElementById('volume').value = data.volume ?? 60;
+    document.getElementById('volumeValue').textContent = data.volume ?? 60;
     (data.subtrim || []).forEach((v, i) => {
       const el = document.getElementById('trim' + i);
       if (el) el.value = v;
@@ -848,12 +859,25 @@ function closeMotorControl() {
   document.getElementById('motorControlPanel').style.display = 'none';
 }
 
+// Beep at the chosen volume (saved first, so the beep uses it).
+function testSpeaker() {
+  const vol = document.getElementById('volume').value;
+  fetch('/setSettings?volume=' + encodeURIComponent(vol))
+    .then(() => fetch('/api/audio/tone', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({notes: [[660, 120], [0, 40], [880, 120], [0, 40], [1320, 200]]})
+    }))
+    .catch(() => {});
+}
+
 function saveSettings() {
   const params = new URLSearchParams();
   params.set('frameDelay', document.getElementById('frameDelay').value);
   params.set('motorCurrentDelay', document.getElementById('motorCurrentDelay').value);
   params.set('motorSpeed', document.getElementById('motorSpeed').value);
   params.set('relaxAtRest', document.getElementById('relaxAtRest').checked ? '1' : '0');
+  params.set('volume', document.getElementById('volume').value);
   for (let i = 0; i < 8; i++) params.set('trim' + i, document.getElementById('trim' + i).value || 0);
   
   // Save theme color

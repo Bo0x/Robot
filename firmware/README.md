@@ -10,6 +10,7 @@ This document provides technical information on the firmware architecture, contr
 > - **Direct joint control** with safety limits ([`/api/joints`](#move-joints-directly)), used by Sesame Brain's "copy me" mode.
 > - **Settings and servo calibration are saved** on the robot; Wi-Fi can be remembered if you choose to.
 > - **Board selection** in one place ([board-config.h](board-config.h)), optional **battery monitoring**, **firmware updates over Wi-Fi**.
+> - **2.1:** optional **speaker** ([Speaker](#speaker-optional)): the robot talks, sings and beeps by itself.
 > - **Safer:** a unique Wi-Fi password per robot, every input range-checked, the robot keeps working if the screen fails.
 >
 > The walking gait and all tricks are the same as before: the host tests check the new gait against the original walking code, write for write.
@@ -141,6 +142,7 @@ The firmware is split into several key files to keep the logic organized and ass
 - **[board-config.h](board-config.h)**: Board selection (pins) and optional battery monitoring.
 - **[motion.h](motion.h)**: The motion system: the non-blocking servo engine, the step sequencer, the steerable walking gait, direct joint control with safety limits, and the custom move format. Plain C++ with no Arduino dependencies.
 - **[movement-sequences.h](movement-sequences.h)**: All built-in tricks, written as data (lists of steps).
+- **[speaker.h](speaker.h)** / **[audio.h](audio.h)**: The optional speaker: plays sound streamed over Wi-Fi in its own task, and beeps.
 - **[legacy-moves.h](legacy-moves.h)**: Where to paste moves written the old way (`setServoAngle()` + `delayWithFace()`, e.g. exported from Sesame Studio).
 - **[sesame-json.h](sesame-json.h)**: Small JSON reader for the API (no extra library needed).
 - **[captive-portal.h](captive-portal.h)**: Contains the HTML, CSS, and JS for the web-based remote control interface.
@@ -324,11 +326,11 @@ GET /cmd?motor=1&value=90
 ```http
 GET /getSettings
 # Returns: {"frameDelay":100,"motorCurrentDelay":20,"motorSpeed":"fast","faceFps":8,
-#           "relaxAtRest":true,"subtrim":[0,0,0,0,0,0,0,0]}
+#           "relaxAtRest":true,"volume":60,"speaker":false,"subtrim":[0,0,0,0,0,0,0,0]}
 
 GET /setSettings?frameDelay=120&motorCurrentDelay=25&motorSpeed=medium&faceFps=10&trim3=-4
 # Values are clamped to safe ranges (frameDelay 20-1000, motorCurrentDelay 0-200,
-# faceFps 1-30, trimN -90..90), saved on the robot, and the applied settings returned.
+# faceFps 1-30, trimN -90..90, volume 0-100), saved on the robot, and the applied settings returned.
 ```
 
 `motorSpeed` is the trick speed: `fast` (original), `medium` or `slow` (smoother). Walking always uses the original timing.
@@ -350,15 +352,16 @@ GET /api/status
   "currentCommand": "forward",
   "busy": true,
   "currentFace": "walk",
-  "firmware": "2.0",
+  "firmware": "2.1",
   "networkConnected": true,
   "apIP": "192.168.4.1",
   "networkIP": "192.168.1.100",
-  "battery": {"volts": 7.62, "low": false, "critical": false}
+  "battery": {"volts": 7.62, "low": false, "critical": false},
+  "audio": {"speaker": true, "playing": false, "volume": 60, "port": 8081}
 }
 ```
 
-`currentCommand` is what the robot is doing right now (`""` when idle), `busy` is true while anything moves. `battery` only appears when battery monitoring is enabled.
+`audio.speaker` is false when no speaker is configured. `currentCommand` is what the robot is doing right now (`""` when idle), `busy` is true while anything moves. `battery` only appears when battery monitoring is enabled.
 
 #### Send Commands
 
@@ -487,6 +490,31 @@ Then play it like any trick: `{"command": "happy_hop"}`, `/cmd?pose=happy_hop`, 
 | `steps` | Each step sets any joints, then waits `wait` ms (0-5000) after they arrive. A step can also change the `face`. `{"repeat": n, "steps": [...]}` repeats a block (n 1-20, nested up to 3 deep). |
 
 Limits: 16 custom moves, 8 KB each, 2 minutes long at most; joint angles are clamped to the safe ranges above. Moves are stored in the robot's flash (LittleFS) and reloaded at boot.
+
+#### Speaker
+
+With a [speaker](#speaker-optional) wired in:
+
+```http
+POST /api/audio/tone
+{"notes": [[880, 100], [0, 50], [1320, 150]]}     (Hz, ms; 0 Hz = a pause; up to 32 notes)
+
+POST /api/audio/stop                               (also done by the "stop" command)
+```
+
+**Playing sound:** open a TCP connection to the robot on port 8081 and send a WAV file
+(16-bit PCM, mono or stereo, 8000-48000 Hz). It plays while it arrives, so a long sound
+needs no memory on the robot; a new sound interrupts the current one. From a PC:
+
+```python
+import socket
+with socket.create_connection(("sesame-robot.local", 8081)) as s, open("hello.wav", "rb") as f:
+    s.sendall(f.read())
+```
+
+`/api/status` shows `"playing": true` until it ends. (A plain TCP port is used rather than an
+HTTP upload so the web server is never busy while the robot talks, and the robot can dance and
+talk at the same time.)
 
 ### Available Commands
 
@@ -774,6 +802,45 @@ With a voltage divider (100k from battery + to the pin, 33k from the pin to GND)
 
 Readings are averaged, and a level only counts after several readings in a row, so servo current spikes don't trigger it. Check the reading with the `batt` serial command and adjust `BATTERY_DIVIDER` if it differs from a multimeter.
 
+## Speaker (Optional)
+
+Give Sesame a voice of its own: Sesame Brain then talks, sings and plays its jokes' drum
+roll from the robot itself instead of the PC. Without a speaker everything works as before.
+
+**Parts** (prices in France, roughly):
+
+| Part | Notes | Price |
+|---|---|---|
+| MAX98357A I2S amplifier board | Adafruit #3006 at Kubii / Gotronic, or the same chip as a clone on Amazon.fr / AliExpress | 3-8 € |
+| Small speaker, 8 Ω, 1-3 W, 28-40 mm | 8 Ω draws less current than 4 Ω: kinder to the battery | 2-6 € |
+| 470 µF capacitor, 10 V or more (optional) | Across the amplifier's VIN and GND, keeps servo noise out of the sound | < 1 € |
+
+**Wiring** (S2 Mini; on other boards use any free GPIO):
+
+| Amplifier pin | Connect to |
+|---|---|
+| VIN | 5V rail |
+| GND | ground rail |
+| BCLK | GPIO 7 |
+| LRC | GPIO 9 |
+| DIN | GPIO 11 |
+| GAIN | not connected (9 dB) |
+| SD | not connected (amplifier always on), or a free GPIO set as `SPEAKER_SD_PIN` to switch it off when quiet |
+| + / - | the speaker |
+
+Then in [board-config.h](board-config.h) set `SPEAKER_BCLK_PIN 7`, `SPEAKER_LRC_PIN 9`,
+`SPEAKER_DIN_PIN 11`, and flash. The robot chirps when it starts. Adjust the volume in the web
+page settings (with a **Test speaker** button), with Sesame Brain's `/volume 50`, or `vol 50`
+in the Serial Monitor.
+
+**Fitting it:** a 28 mm speaker is small enough to tuck into the body next to the electronics;
+fix it with a drop of hot glue or double-sided foam tape, facing a gap in the shell so the
+sound gets out (or drill a few 2 mm holes in the top cover above it). Check the space in your
+print before ordering a bigger one. Keep the speaker's wires away from the servo wires.
+
+**Power:** at full volume the amplifier can draw half an amp on top of the servos. If the robot
+resets while talking and moving, lower the volume (60 is the default) or use an 8 Ω speaker.
+
 ## Serial Console
 
 Open the Serial Monitor at 115200 baud and type `help`:
@@ -788,6 +855,7 @@ Open the Serial Monitor at 115200 baud and type `help`:
 | `<motor 0-7> <angle>` / `all <angle>` | move servos directly (no limits; for assembly) |
 | `st` / `st <motor> <-90..90>` / `st save` / `st reset` | servo calibration (subtrim) |
 | `batt` | battery voltage |
+| `beep` / `vol <0-100>` | test the speaker / set and save its volume |
 | `wifi` | Wi-Fi name, password and addresses |
 
 ## Writing Moves in Code

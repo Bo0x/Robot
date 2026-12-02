@@ -32,8 +32,9 @@
 #include "motion.h"
 #include "movement-sequences.h"
 #include "captive-portal.h"
+#include "speaker.h"
 
-#define FIRMWARE_VERSION "2.0"
+#define FIRMWARE_VERSION "2.1"
 
 // --- Access Point Configuration ---
 // The network the robot creates. Leave AP_PASS empty to give this robot its own
@@ -78,6 +79,7 @@ struct Settings {
   uint8_t motorSpeed = 0;          // 0 = fast (original), 1 = medium, 2 = slow
   uint8_t faceFps = 8;
   bool relaxAtRest = true;         // let the servos go limp after "rest"
+  uint8_t volume = 60;             // speaker volume 0-100 (only with a speaker)
   int8_t subtrim[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 Settings settings;
@@ -317,6 +319,7 @@ CmdResult runCommand(const String& cmd) {
       queuedAfterLegacy = "";
     }
     motion.stop(now);
+    speakerStop();  // "stop" also means "be quiet"
     return CMD_OK;
   }
   if (batteryCritical && !isLowPowerCommand(cmd)) return CMD_LOW_BATTERY;
@@ -443,6 +446,7 @@ void applySettings() {
   motion.engine.staggerMs = settings.motorCurrentDelay;
   motion.trickSpeedDps = SPEED_DPS[settings.motorSpeed];
   motion.relaxAtRest = settings.relaxAtRest;
+  speakerSetVolume(settings.volume);
 }
 
 void loadSettings() {
@@ -451,6 +455,7 @@ void loadSettings() {
   settings.motorSpeed = (uint8_t)constrain(prefs.getInt("spd", 0), 0, 2);
   settings.faceFps = (uint8_t)constrain(prefs.getInt("fps", 8), 1, 30);
   settings.relaxAtRest = prefs.getBool("relax", true);
+  settings.volume = (uint8_t)constrain(prefs.getInt("vol", 60), 0, 100);
   int8_t trim[8];
   if (prefs.getBytesLength("trim") == sizeof(trim) && prefs.getBytes("trim", trim, sizeof(trim)) == sizeof(trim)) {
     for (int i = 0; i < 8; i++) settings.subtrim[i] = (int8_t)constrain(trim[i], -90, 90);
@@ -464,6 +469,7 @@ void saveSettings() {
   prefs.putInt("spd", settings.motorSpeed);
   prefs.putInt("fps", settings.faceFps);
   prefs.putBool("relax", settings.relaxAtRest);
+  prefs.putInt("vol", settings.volume);
   prefs.putBytes("trim", settings.subtrim, sizeof(settings.subtrim));
 }
 
@@ -569,6 +575,8 @@ String settingsJson() {
   json += ",\"motorSpeed\":\"" + String(SPEED_NAMES[settings.motorSpeed]) + "\"";
   json += ",\"faceFps\":" + String(settings.faceFps);
   json += ",\"relaxAtRest\":" + String(settings.relaxAtRest ? "true" : "false");
+  json += ",\"volume\":" + String(settings.volume);
+  json += ",\"speaker\":" + String(speakerAvailable() ? "true" : "false");
   json += ",\"subtrim\":[";
   for (int i = 0; i < 8; i++) {
     if (i) json += ",";
@@ -594,6 +602,7 @@ void handleSetSettings() {
     }
   }
   if (server.hasArg("relaxAtRest")) settings.relaxAtRest = server.arg("relaxAtRest") == "1" || server.arg("relaxAtRest") == "true";
+  if (server.hasArg("volume")) settings.volume = (uint8_t)constrain(server.arg("volume").toInt(), 0, 100);
   for (int i = 0; i < 8; i++) {
     String key = "trim" + String(i);
     if (server.hasArg(key)) settings.subtrim[i] = (int8_t)constrain(server.arg(key).toInt(), -90, 90);
@@ -624,6 +633,9 @@ void handleGetStatus() {
     json += ",\"low\":" + String(batteryLow ? "true" : "false");
     json += ",\"critical\":" + String(batteryCritical ? "true" : "false") + "}";
   }
+  json += ",\"audio\":{\"speaker\":" + String(speakerAvailable() ? "true" : "false");
+  json += ",\"playing\":" + String(speakerIsPlaying() ? "true" : "false");
+  json += ",\"volume\":" + String(settings.volume) + ",\"port\":" + String(AUDIO_PORT) + "}";
   json += "}";
   server.send(200, "application/json", json);
 }
@@ -737,6 +749,39 @@ void handleJoints() {
   exitIdle();
   recordInput();
   motion.puppet(angles, speed, true, millis());
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+// POST /api/audio/tone {"notes":[[880,100],[0,50],[1320,150]]}  (Hz, ms; 0 Hz = pause)
+void handleAudioTone() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  const JsonValue* notes = root.get("notes");
+  if (!notes || !notes->isArr() || notes->items.empty() || notes->items.size() > MAX_TONE_NOTES) {
+    sendError(400, "notes must be a list of 1 to 32 [Hz, ms] pairs");
+    return;
+  }
+  ToneNote list[MAX_TONE_NOTES];
+  for (size_t i = 0; i < notes->items.size(); i++) {
+    const JsonValue& n = notes->items[i];
+    if (!n.isArr() || n.items.size() != 2 || !n.items[0].isNum() || !n.items[1].isNum() ||
+        n.items[0].n < 0 || n.items[0].n > 8000 || n.items[1].n < 10 || n.items[1].n > 2000) {
+      sendError(400, "each note is [Hz 0-8000, ms 10-2000]");
+      return;
+    }
+    list[i].freq = (uint16_t)n.items[0].n;
+    list[i].ms = (uint16_t)n.items[1].n;
+  }
+  if (!speakerTones(list, notes->items.size())) {
+    sendError(503, "no speaker (see board-config.h)");
+    return;
+  }
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+// POST /api/audio/stop
+void handleAudioStop() {
+  speakerStop();
   server.send(200, "application/json", "{\"status\":\"ok\"}");
 }
 
@@ -1138,6 +1183,7 @@ void setupOta() {
   ArduinoOTA.setPassword(apPassword.c_str());
   ArduinoOTA.setMdnsEnabled(false);  // we announce it ourselves in startMdns()
   ArduinoOTA.onStart([]() {
+    speakerStop();
     motion.relax();
     if (displayOk) {
       display.clearDisplay();
@@ -1271,6 +1317,8 @@ void setup() {
   server.on("/api/joints", handleJoints);
   server.on("/api/moves", handleMoves);
   server.on("/api/moves/delete", handleMoveDelete);
+  server.on("/api/audio/tone", handleAudioTone);
+  server.on("/api/audio/stop", handleAudioStop);
 
   // WiFi provisioning endpoints (runtime network setup from the web UI)
   server.on("/api/wifi/scan", handleWifiScan);
@@ -1281,6 +1329,18 @@ void setup() {
   // Catch-all route for captive portal (/api/* paths get a JSON 404)
   server.onNotFound(handleNotFound);
   server.begin();
+
+  // Speaker (optional, board-config.h): sound arrives on AUDIO_PORT.
+  if (SPEAKER_BCLK_PIN >= 0) {
+    if (speakerBegin()) {
+      speakerSetVolume(settings.volume);
+      static const ToneNote hello[] = {{880, 70}, {0, 30}, {1320, 70}, {0, 30}, {1760, 120}};
+      speakerTones(hello, sizeof(hello) / sizeof(hello[0]));
+      Serial.println("Speaker ready on port " + String(AUDIO_PORT));
+    } else {
+      Serial.println(F("Speaker: I2S could not start (check the pins in board-config.h)."));
+    }
+  }
 
   // Motion system. Servos are attached the first time a move uses them, so
   // the robot doesn't twitch at power-on.
@@ -1352,6 +1412,7 @@ void printSerialHelp() {
   Serial.println(F("  st <motor> <-90..90>            set subtrim"));
   Serial.println(F("  st save / st reset              save subtrim on the robot / reset to 0"));
   Serial.println(F("  batt                            battery voltage"));
+  Serial.println(F("  beep / vol <0-100>              test the speaker / set and save its volume"));
   Serial.println(F("  wifi                            Wi-Fi name, password and addresses"));
 }
 
@@ -1438,6 +1499,16 @@ void runSerialCommand(const char* buf) {
   } else if (strcmp(buf, "batt") == 0) {
     if (BATTERY_ADC_PIN < 0) Serial.println("Battery monitoring is off (see board-config.h).");
     else { Serial.print(batteryVolts, 2); Serial.println(" V"); }
+  } else if (strcmp(buf, "beep") == 0) {
+    static const ToneNote beep[] = {{660, 120}, {0, 40}, {990, 180}};
+    if (!speakerTones(beep, 3)) Serial.println("No speaker (see board-config.h).");
+  } else if (strncmp(buf, "vol ", 4) == 0) {
+    if (sscanf(buf + 4, "%d", &angle) == 1 && angle >= 0 && angle <= 100) {
+      settings.volume = (uint8_t)angle;
+      applySettings();
+      saveSettings();
+      Serial.println("Volume " + String(angle));
+    }
   } else if (strcmp(buf, "wifi") == 0) {
     Serial.println("Robot Wi-Fi: " AP_SSID "  password: " + apPassword + "  IP: " + WiFi.softAPIP().toString());
     if (networkConnected) Serial.println("Home network: " + WiFi.SSID() + "  IP: " + networkIP.toString());

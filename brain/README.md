@@ -14,12 +14,13 @@ Sesame: What do you call a dog magician? ... A labracadabrador!   (ba-dum-tss)
 ```
 
 Type or speak a sentence. The model picks a short reply, an emotion for the face and up
-to five moves. The program speaks the reply through the PC's speakers, shows the faces on
-the robot and runs the moves.
+to five moves. The program speaks the reply (from the robot's own speaker if it has one,
+otherwise the PC's speakers), shows the faces on the robot and runs the moves.
 
 What it can do:
 - **Chat and move**: a real back-and-forth conversation, with all the robot's tricks, walking and faces.
 - **Jokes, riddles, songs and stories**: funny, silly and always kid-friendly.
+- **Talks from the robot itself**: with a small speaker added to the robot (about 10 €, see below).
 - **Voice input**: press Enter and talk, or hands-free with "Sesame, ...". Whisper runs on your PC.
 - **Copy me**: the PC's webcam follows your arms, and Sesame copies them with its front legs.
 - **Invent moves**: "make up a move" creates a new move from safe poses, saves it on the
@@ -97,6 +98,22 @@ against a list of words (`sesame_brain/safety.py`; add your own to `EXTRA_WORDS`
 that fails is replaced by "Oops, my circuits got tangled! Want to hear a joke instead?". Use
 `--age 5` (or `SESAME_AGE` in `start.bat`) for simpler words, or `--age 10` for older kids.
 
+## The robot's own speaker
+
+Add a tiny amplifier and speaker to the robot (parts, wiring and setup in
+[firmware/README.md, "Speaker"](../firmware/README.md#speaker-optional)) and Sesame talks,
+sings, giggles and plays its joke drum from its own body. Nothing to configure here: when the
+robot reports a speaker, Sesame Brain uses it.
+
+The voice is still made on the PC (same Windows voices, `--voice` still works), turned into a
+sound file and streamed to the robot over Wi-Fi, which plays it while it keeps moving, so it
+can sing and dance at the same time. Saying or typing "stop" also stops it talking.
+
+- `/volume 40` sets the robot speaker's volume (saved on the robot).
+- `--speaker pc` keeps using the PC speakers; `--speaker robot` asks for the robot's (and says
+  so if it has none). Also `SESAME_SPEAKER` in `start.bat`.
+- If sending sound to the robot fails, that sentence comes out of the PC instead.
+
 ## Talking to Sesame
 
 **Push-to-talk** (`--talk`, or `SESAME_TALK=1` in `start.bat`): press Enter on an empty line,
@@ -168,7 +185,8 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `/invent <idea>` | Make up a new move |
 | `/forget <move>` | Delete a learned move |
 | `/internet on` / `off` | Allow or block lookups |
-| `/stop` | Stop moving (Ctrl+C also stops the robot) |
+| `/volume <0-100>` | The robot speaker's volume |
+| `/stop` | Stop moving and talking (Ctrl+C also stops the robot) |
 | `/status` | Show what the robot is doing |
 | `/reset` | Forget the conversation |
 | `/quit` | Leave |
@@ -181,6 +199,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `--dry-run` | off | Work without a robot |
 | `--model NAME` | `gemma3:4b` | Any Ollama model. Bigger is smarter but slower |
 | `--no-voice` | voice on | Don't speak replies |
+| `--speaker auto\|robot\|pc` | `auto` | Where the voice comes from (`SESAME_SPEAKER`) |
 | `--list-voices` / `--voice NAME` | Windows default voice | e.g. `--voice "Microsoft Zira Desktop"` |
 | `--talk` / `--listen` | off | Push-to-talk / hands-free (`SESAME_TALK`, `SESAME_LISTEN`) |
 | `--wake-word WORD` | `sesame` | Name for hands-free mode |
@@ -220,7 +239,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `sesame_brain/voice.py` | Microphone, speech detection, Whisper, wake word |
 | `sesame_brain/copyme.py` | Webcam pose tracking and the arms-to-legs mapping |
 | `sesame_brain/internet.py` | Wikipedia and weather lookups |
-| `sesame_brain/speech.py` | Speaks, sings and plays jingles through the PC's speakers |
+| `sesame_brain/speech.py` | Speaks, sings and plays jingles, on the PC or the robot's speaker |
 | `sesame_brain/jokes.py` | The joke and riddle book |
 | `sesame_brain/safety.py` | The word filter on everything Sesame says |
 | `sesame_brain/__main__.py` | The program |
@@ -230,5 +249,4 @@ Chatting uses only Python's standard library; the `requirements-*.txt` files are
 
 ## Coming next
 
-1. Robot speaker: replies played on the robot itself.
-2. Camera on the robot (XIAO ESP32S3 Sense): "come here", "follow me", "what do you see?".
+1. Camera on the robot (XIAO ESP32S3 Sense): "come here", "follow me", "what do you see?".

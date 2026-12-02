@@ -41,3 +41,21 @@
 #define BATTERY_DIVIDER    4.03f   // (100k + 33k) / 33k
 #define BATTERY_LOW_V      6.8f    // 2S Li-ion: warning face below this
 #define BATTERY_CUTOFF_V   6.4f    // stop moving and rest below this (protects the cells)
+
+// ======================================================================
+// Speaker (optional): MAX98357A I2S amplifier board + small speaker
+// ======================================================================
+// Wiring (see firmware/README.md, "Speaker"):
+//   amp VIN -> 5V rail, GND -> GND, BCLK/LRC/DIN -> the pins below,
+//   SD and GAIN unconnected (SD may go to SPEAKER_SD_PIN to switch the amp off).
+// On the S2 Mini, 7 / 9 / 11 are free. Any free GPIO works on other boards.
+// -1 = no speaker. With a speaker, Sesame Brain talks through the robot.
+#ifndef SPEAKER_BCLK_PIN
+#define SPEAKER_BCLK_PIN   -1   // e.g. 7 on the S2 Mini
+#define SPEAKER_LRC_PIN    -1   // e.g. 9
+#define SPEAKER_DIN_PIN    -1   // e.g. 11
+#endif
+#ifndef SPEAKER_SD_PIN
+#define SPEAKER_SD_PIN     -1   // optional amplifier on/off pin
+#endif
+#define AUDIO_PORT         8081 // where sound is sent (TCP)

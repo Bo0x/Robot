@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
+import socket
 import time
+import wave
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,6 +149,77 @@ class Robot:
                 pass  # busy animating; try again
 
 
+    # -- Speaker (firmware 2.1 + a speaker wired in) ----------------------------
+
+    def speaker_info(self) -> dict | None:
+        """{"speaker": true, "playing": ..., "volume": ..., "port": 8081} or None."""
+        try:
+            audio = self.status().get("audio")
+        except RobotError:
+            return None
+        return audio if isinstance(audio, dict) and audio.get("speaker") else None
+
+    def play_wav(self, data: bytes, stop_event=None) -> None:
+        """Play a WAV file on the robot and wait until it has finished.
+
+        The sound is streamed to the robot's audio port, which plays it as it
+        arrives (so sending takes about as long as the sound itself)."""
+        info = self.speaker_info() or {}
+        port = int(info.get("port", 8081))
+        host = urllib.parse.urlsplit(self.base_url).hostname
+        seconds = wav_seconds(data)
+        start = time.monotonic()
+        try:
+            with socket.create_connection((host, port), timeout=5) as sock:
+                for i in range(0, len(data), 4096):
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    sock.sendall(data[i:i + 4096])
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        except OSError as e:
+            raise RobotError(f"cannot send sound to the robot ({e})") from e
+        # The robot still has a little sound buffered: wait for it to finish.
+        deadline = start + seconds + 3.0
+        while time.monotonic() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                self.audio_stop()
+                return
+            remaining = start + seconds - time.monotonic()
+            if remaining > 0.4:
+                time.sleep(min(remaining - 0.3, 0.5))
+                continue
+            try:
+                audio = self.status().get("audio") or {}
+            except RobotError:
+                return
+            if not audio.get("playing"):
+                return
+            time.sleep(0.1)
+
+    def audio_stop(self) -> None:
+        try:
+            self._request("/api/audio/stop", {})
+        except RobotError:
+            pass
+
+    def tone(self, notes) -> None:
+        self._request("/api/audio/tone", {"notes": [[int(f), int(ms)] for f, ms in notes]})
+
+    def set_volume(self, volume: int) -> None:
+        self._request(f"/setSettings?volume={max(0, min(100, int(volume)))}")
+
+
+def wav_seconds(data: bytes) -> float:
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            return w.getnframes() / float(w.getframerate())
+    except (wave.Error, EOFError):
+        return 0.0
+
+
 class DryRunRobot:
     """Pretends to be a robot and prints what it would do. No hardware needed."""
 
@@ -201,6 +275,26 @@ class DryRunRobot:
 
     def is_busy(self, command: str) -> bool:
         return False
+
+    speaker = False  # set True to pretend a speaker is wired in
+
+    def speaker_info(self) -> dict | None:
+        return {"speaker": True, "playing": False, "volume": 60, "port": 8081} if self.speaker else None
+
+    def play_wav(self, data: bytes, stop_event=None) -> None:
+        seconds = wav_seconds(data)
+        self.log.append(("play_wav", round(seconds, 2)))
+        print(f"   [robot speaker] {seconds:.1f} s of sound")
+        time.sleep(seconds / self.speedup)
+
+    def audio_stop(self) -> None:
+        self.log.append(("audio_stop",))
+
+    def tone(self, notes) -> None:
+        self.log.append(("tone", list(notes)))
+
+    def set_volume(self, volume: int) -> None:
+        self.log.append(("volume", volume))
 
     def wait_until_idle(self, command: str, timeout: float = POSE_TIMEOUT_SECONDS) -> None:
         time.sleep(1.0 / self.speedup)

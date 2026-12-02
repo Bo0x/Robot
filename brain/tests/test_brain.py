@@ -6,6 +6,7 @@ Voice tests need numpy (requirements-voice.txt) and are skipped without it.
 
 import datetime as dt
 import io
+import time
 import json
 import math
 import re
@@ -58,8 +59,12 @@ class FakeRobotHandler(BaseHTTPRequestHandler):
             st["status_calls"] += 1
             if st["current"] and st["status_calls"] >= 2:  # a move "finishes"
                 st["current"] = ""
-            self._send(200, {"currentCommand": st["current"], "busy": bool(st["current"]),
-                             "currentFace": st["face"], "firmware": "2.0"})
+            status = {"currentCommand": st["current"], "busy": bool(st["current"]),
+                      "currentFace": st["face"], "firmware": "2.1"}
+            if st.get("audio_port"):
+                status["audio"] = {"speaker": True, "playing": st.get("playing", False),
+                                   "volume": 60, "port": st["audio_port"]}
+            self._send(200, status)
         elif self.path == "/api/moves" and not st["legacy"]:
             self._send(200, {"builtin": list(robot.POSE_COMMANDS), "custom": list(st["custom"]),
                              "descriptions": {k: v.get("description", "") for k, v in st["custom"].items()}})
@@ -89,6 +94,9 @@ class FakeRobotHandler(BaseHTTPRequestHandler):
             st["current"] = "walk"
             st["status_calls"] = 0
             return self._send(200, {"status": "ok"})
+        if path == "/api/audio/stop":
+            st["audio_stops"] = st.get("audio_stops", 0) + 1
+            return self._send(200, {"status": "ok"})
         if path == "/api/joints":
             return self._send(200, {"status": "ok"})
         if path == "/api/moves":
@@ -116,7 +124,8 @@ class FakeServer:
         self.httpd.server_close()
 
 
-class RobotClientTest(unittest.TestCase):
+class FakeRobotFixture(unittest.TestCase):
+    """A fake robot on a local port (no tests of its own)."""
     legacy = False
 
     def setUp(self):
@@ -130,6 +139,8 @@ class RobotClientTest(unittest.TestCase):
     def tearDown(self):
         self.server.close()
 
+
+class RobotClientTest(FakeRobotFixture):
     def test_url_without_scheme(self):
         self.assertEqual(Robot("192.168.4.1/").base_url, "http://192.168.4.1")
 
@@ -958,6 +969,185 @@ class FunSessionTest(unittest.TestCase):
         log = [e[:2] for e in self.robot.log if e[0] in ("command", "walk")]
         self.assertIn(("command", "dance"), log)
         self.assertEqual(log[-1][0], "walk")  # walking only after the song
+
+
+# ---------------------------------------------------------------------------
+# The robot's speaker
+# ---------------------------------------------------------------------------
+
+def make_wav(seconds: float, rate: int = 22050) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\x01\x00" * int(seconds * rate))
+    return buf.getvalue()
+
+
+class FakeAudioPort:
+    """Plays the part of the robot's audio port (TCP 8081): receives a WAV and
+    reports "playing" in /api/status until it has all arrived."""
+
+    def __init__(self, state):
+        import socket
+        self.state = state
+        self.received = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(2)
+        self.port = self.sock.getsockname()[1]
+        state["audio_port"] = self.port
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.state["playing"] = True
+            data = b""
+            with conn:
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            self.received.append(data)
+            self.state["playing"] = False
+
+    def close(self):
+        import socket
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class RobotSpeakerTest(FakeRobotFixture):
+    """Streaming sound to the robot (uses the fake robot from RobotClientTest)."""
+
+    def setUp(self):
+        super().setUp()
+        self.audio = FakeAudioPort(self.state)
+
+    def tearDown(self):
+        self.audio.close()
+        super().tearDown()
+
+    def test_wav_is_streamed_and_waited_for(self):
+        self.assertEqual(self.robot.speaker_info()["port"], self.audio.port)
+        data = make_wav(0.3)
+        start = time.monotonic()
+        self.robot.play_wav(data)
+        self.assertEqual(self.audio.received, [data])
+        self.assertFalse(self.state["playing"])
+        self.assertLess(time.monotonic() - start, 3.0)
+
+    def test_stop_while_talking(self):
+        stop = threading.Event()
+        stop.set()
+        self.robot.play_wav(make_wav(5.0), stop)
+        self.assertEqual(self.state.get("audio_stops"), 1)
+
+    def test_no_speaker(self):
+        del self.state["audio_port"]
+        self.assertIsNone(self.robot.speaker_info())
+
+    def test_audio_port_closed(self):
+        self.audio.close()
+        with self.assertRaises(RobotError):
+            self.robot.play_wav(make_wav(0.1))
+
+
+class RenderTest(unittest.TestCase):
+    def fake_powershell(self, args, env=None, **kw):
+        self.scripts.append(args[-1])
+        self.texts.append(env["SESAME_SAY"])
+        with open(env["SESAME_OUT"], "wb") as f:
+            f.write(make_wav(0.5))
+
+    def setUp(self):
+        self.scripts, self.texts = [], []
+
+    def test_windows_rendering_passes_text_as_data(self):
+        evil = "'); Remove-Item C:\\ ; ('"
+        with mock.patch.object(speech.sys, "platform", "win32"), \
+             mock.patch.object(speech.subprocess, "run", side_effect=self.fake_powershell):
+            speech_wav = speech.render_speech(evil, "Microsoft Zira Desktop")
+            song_wav = speech.render_song(["la la " + evil], "march")
+            laugh_wav = speech.render_laugh()
+        self.assertAlmostEqual(robot.wav_seconds(speech_wav), 0.5, places=2)
+        # The song comes with its jingles, joined into one sound.
+        self.assertAlmostEqual(robot.wav_seconds(song_wav), 0.5 + 0.52 + 0.89, delta=0.05)
+        self.assertGreater(robot.wav_seconds(laugh_wav), 0.4)
+        self.assertTrue(all("Remove-Item" not in sc for sc in self.scripts))
+        self.assertIn("SetOutputToWaveFile", self.scripts[0])
+        self.assertIn("SpFileStream", self.scripts[1])
+        self.assertIn("&lt;", speech.song_xml(["<"]))
+
+    def test_nothing_to_render_with(self):
+        with mock.patch.object(speech.sys, "platform", "linux"), \
+             mock.patch.object(speech.shutil, "which", return_value=None):
+            self.assertIsNone(speech.render_speech("hello"))
+            self.assertIsNone(speech.render_song(["hello"]))
+
+    def test_concat_skips_other_formats(self):
+        joined = speech.concat_wavs([make_wav(0.2), None, make_wav(0.2, rate=16000), b"junk", make_wav(0.3)])
+        self.assertAlmostEqual(robot.wav_seconds(joined), 0.5, places=2)
+        self.assertIsNone(speech.concat_wavs([None, b"junk"]))
+
+
+class RobotSpeakerOutputTest(unittest.TestCase):
+    def setUp(self):
+        self.bot = DryRunRobot(speedup=1000)
+        self.bot.speaker = True
+        self.pc = mock.Mock()
+        self.out = speech.RobotSpeaker(self.bot, fallback=self.pc, log=lambda *_: None)
+
+    def test_speech_goes_to_the_robot(self):
+        with mock.patch.object(speech, "render_speech", return_value=make_wav(1.0)), \
+             redirect_stdout(io.StringIO()):
+            self.out.speak("Hello!")
+        self.assertEqual(self.bot.log, [("play_wav", 1.0)])
+        self.pc.speak.assert_not_called()
+
+    def test_jingles_go_to_the_robot(self):
+        with redirect_stdout(io.StringIO()):
+            self.out.sound("rimshot")
+        self.assertEqual(self.bot.log[0][0], "play_wav")
+
+    def test_falls_back_to_pc(self):
+        with mock.patch.object(speech, "render_speech", return_value=None):
+            self.out.speak("Hello!")
+        self.pc.speak.assert_called_once_with("Hello!")
+        with mock.patch.object(speech, "render_speech", return_value=make_wav(0.1)), \
+             mock.patch.object(self.bot, "play_wav", side_effect=RobotError("robot unplugged")):
+            self.out.speak("Again")
+        self.pc.speak.assert_called_with("Again")
+
+    def test_choose_output(self):
+        from sesame_brain.__main__ import choose_output
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertIsInstance(choose_output(parse_args([]), self.bot, None), speech.RobotSpeaker)
+            self.assertIsInstance(choose_output(parse_args(["--speaker", "pc"]), self.bot, None), speech.PcSpeaker)
+            self.bot.speaker = False
+            self.assertIsInstance(choose_output(parse_args(["--speaker", "robot"]), self.bot, None), speech.PcSpeaker)
+        self.assertIn("has no speaker", out.getvalue())
+
+    def test_joke_on_the_robot_speaker(self):
+        session = Session(parse_args(["--dry-run"]), self.bot, FakeBrain())
+        session.voice_on = True
+        session.out = self.out
+        with mock.patch.object(speech, "render_speech", return_value=make_wav(0.5)), \
+             mock.patch.object(speech, "render_laugh", return_value=make_wav(0.5)), \
+             mock.patch("random.random", return_value=0.0), \
+             mock.patch.object(session, "wait"), redirect_stdout(io.StringIO()):
+            session.act_out(llm.Plan("Why?", "happy", kind="joke", punchline="Because!"))
+        plays = [e for e in self.bot.log if e[0] == "play_wav"]
+        self.assertEqual(len(plays), 4)  # set-up, punchline, drum, giggle
 
 
 class SpeechTest(unittest.TestCase):

@@ -27,3 +27,21 @@ class WiFiClass {
   void scanDelete();
 };
 extern WiFiClass WiFi;
+
+class WiFiClient {
+ public:
+  int available();
+  int read(uint8_t* buf, size_t size);
+  uint8_t connected();
+  void stop();
+  int setNoDelay(bool);
+  explicit operator bool();
+};
+class WiFiServer {
+ public:
+  explicit WiFiServer(uint16_t port);
+  void begin();
+  void setNoDelay(bool);
+  bool hasClient();
+  WiFiClient available();
+};
