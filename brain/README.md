@@ -1,16 +1,30 @@
 # Sesame Brain
 
-Chat with your Sesame robot through a small AI model that runs **on your own PC**.
-Nothing is sent to the internet.
+Talk with your Sesame robot through a small AI model that runs **on your own PC**.
+By default nothing is sent to the internet.
 
 ```
-You: Can you dance for me?
-Sesame: Watch my moves!          (robot shows a talking face, then dances)
+You: Sesame, can you dance for me?
+Sesame: Watch my moves!              (talking face, then it dances)
+You: Make up a new dance called robot boogie!
+Sesame: Ooh, here's my robot boogie! (designs it, saves it on the robot, does it)
+You: Copy me!                        (the webcam watches your arms; Sesame copies them)
 ```
 
-Type a sentence. The model picks a short reply, an emotion for the face and up to five
-moves. The program speaks the reply through the PC's speakers (until the robot has its
-own speaker), shows the faces on the robot and runs the moves.
+Type or speak a sentence. The model picks a short reply, an emotion for the face and up
+to five moves. The program speaks the reply through the PC's speakers, shows the faces on
+the robot and runs the moves.
+
+What it can do:
+- **Chat and move**: all the robot's tricks, walking, faces.
+- **Voice input**: press Enter and talk, or hands-free with "Sesame, ...". Whisper runs on your PC.
+- **Copy me**: the PC's webcam follows your arms, and Sesame copies them with its front legs.
+- **Invent moves**: "make up a move" creates a new move from safe poses, saves it on the
+  robot, and Sesame remembers it from then on (up to 16).
+- **Internet (optional, off by default)**: look things up on Wikipedia and check the weather.
+
+Needs robot firmware 2.0 (in `firmware/`) for walking with a timer, copy-me and new moves.
+Older firmware still works for chatting and the built-in tricks.
 
 ## Setup on Windows
 
@@ -28,31 +42,100 @@ own speaker), shows the faces on the robot and runs the moves.
    ```
    ollama pull gemma3:4b
    ```
-4. **Connect the robot.** Pick one:
-   - **On your home Wi-Fi (recommended).** In `firmware/sesame-firmware-main.ino`, set
-     `NETWORK_SSID`, `NETWORK_PASS` and `ENABLE_NETWORK_MODE true`, then flash the robot.
-     The robot is then reachable at `sesame-robot.local`. Wi-Fi set up from the robot's web
-     page also works, but the robot forgets it when switched off.
-   - **On the robot's own Wi-Fi.** Connect the PC to `Sesame-Controller` (password
-     `12345678`) and use the address `192.168.4.1`. Ollama is on your PC, so it still works
-     without internet.
-5. **Start it:** double-click `start.bat`, or in a terminal in this folder:
+4. **Optional extras** (in a terminal in this `brain` folder):
+   ```
+   py -m pip install -r requirements-voice.txt
+   py -m pip install -r requirements-gpu.txt
+   py -m pip install -r requirements-camera.txt
+   ```
+   The first is for voice input, the second makes it faster on your RTX graphics card
+   (it works on the CPU without it), the third is for copy-me.
+5. **Connect the robot.** Pick one:
+   - **On your home Wi-Fi (recommended).** Open the robot's web page, choose your network in
+     the Wi-Fi section and tick **Remember this network**. The robot is then reachable at
+     `sesame-robot.local`. (Or set `NETWORK_SSID`/`NETWORK_PASS` in the firmware.)
+   - **On the robot's own Wi-Fi.** Connect the PC to `Sesame-Controller` and use the address
+     `192.168.4.1`. The password is shown on the robot's screen. Ollama runs on your PC, so
+     chatting still works without internet.
+6. **Start it:** double-click `start.bat`, or in a terminal in this folder:
    ```
    py -m sesame_brain
    ```
+   Turn voice input and the internet on or off at the top of `start.bat`.
 
 If `sesame-robot.local` isn't found, use the IP address that scrolls across the robot's
 screen: edit it in `start.bat`, or run `py -m sesame_brain --robot 192.168.1.42`.
 
 **No robot yet?** Run `py -m sesame_brain --dry-run`. The moves are printed instead.
 
+## Talking to Sesame
+
+**Push-to-talk** (`--talk`, or `SESAME_TALK=1` in `start.bat`): press Enter on an empty line,
+speak, then stop. Recording ends by itself when you pause. Typing still works.
+
+**Hands-free** (`--listen`, or `SESAME_LISTEN=1`): Sesame listens all the time. Start with its
+name: *"Sesame, do a push-up!"*. Saying just *"Sesame"* makes it answer "Yes?". Right after it
+answers, you can reply without its name for a few seconds.
+
+**Saying "stop" always stops the robot** in hands-free mode, even during a move, copy-me, or
+without the name.
+
+Speech recognition uses Whisper (`small.en`, downloaded once, about 500 MB) on the graphics
+card if `requirements-gpu.txt` is installed, else on the processor. For kids' voices,
+`--whisper-model medium.en` is more accurate (1.5 GB, still fast on an RTX 3070). The
+microphone isn't recorded while Sesame speaks, so it doesn't answer itself. No audio leaves
+the PC.
+
+Microphone problems: `py -m sesame_brain --list-mics`, then `--mic 3`. Check that the mic is
+allowed in Windows Settings > Privacy & security > Microphone.
+
+## Copy me
+
+Say or type *"copy me"* (or `/copyme`). A window shows the webcam. Stand back so your arms and
+shoulders are in the picture:
+
+- **Raise one arm**: Sesame shifts onto three legs and lifts the matching front leg, as high as your arm.
+- **Raise both arms**: Sesame sits up and lifts both front legs.
+- **Arms down**: Sesame stands.
+
+It works like a mirror (your right arm moves the leg on your right as you face the robot);
+`--no-mirror` swaps that. It ends after a minute, when you press **Q** in the window, or say
+"stop". The pose tracking model (6 MB) downloads once from Google's MediaPipe site; the video
+stays on the PC.
+
+## Invented moves
+
+Ask Sesame to *"invent a new dance"*, *"make up a move called zoomies"*, or type
+`/invent a sleepy stretch`. The model chains poses taken from Sesame's own tricks (so they are
+balanced and safe; the robot also clamps every joint), the move is saved on the robot with a
+description, and Sesame can do it again whenever someone asks, also from the robot's web page
+(**My Moves**). `/moves` lists them, `/forget zoomies` deletes one. The robot holds up to 16.
+
+## Internet (optional)
+
+Off unless you start with `--internet` (or `SESAME_INTERNET=1` in `start.bat`), or type
+`/internet on`. Sesame can then:
+- look things up on **Simple English Wikipedia** (written for children and learners), falling
+  back to English Wikipedia: *"how big is a blue whale?"*
+- check the **weather** with Open-Meteo (free, no account): *"will it rain tomorrow?"*. Set
+  your town with `--city Lyon` (or `SESAME_CITY` in `start.bat`).
+
+Only the search words go out (like "blue whale" or "Lyon"), never the conversation. The model
+first says "Let me check!", the program fetches the answer, and the model explains it in
+simple words. Wikipedia isn't written for young children, so the model is told to keep it
+child-friendly, but a grown-up nearby is a good idea when it's on.
+
 ## Commands while chatting
 
 | Command | What it does |
 |---|---|
-| `/moves` | List all moves and emotions |
+| `/moves` | List all moves (built-in and learned) and emotions |
 | `/do forward 2` | Run a move directly (walking moves take a number of seconds) |
 | `/face love` | Show a face |
+| `/copyme [seconds]` | Copy me with the webcam |
+| `/invent <idea>` | Make up a new move |
+| `/forget <move>` | Delete a learned move |
+| `/internet on` / `off` | Allow or block lookups |
 | `/stop` | Stop moving (Ctrl+C also stops the robot) |
 | `/status` | Show what the robot is doing |
 | `/reset` | Forget the conversation |
@@ -62,19 +145,33 @@ screen: edit it in `start.bat`, or run `py -m sesame_brain --robot 192.168.1.42`
 
 | Option | Default | |
 |---|---|---|
-| `--robot ADDRESS` | `sesame-robot.local` | Also read from the `SESAME_ROBOT` environment variable |
+| `--robot ADDRESS` | `sesame-robot.local` | Also `SESAME_ROBOT` |
 | `--dry-run` | off | Work without a robot |
 | `--model NAME` | `gemma3:4b` | Any Ollama model. Bigger is smarter but slower |
 | `--no-voice` | voice on | Don't speak replies |
 | `--list-voices` / `--voice NAME` | Windows default voice | e.g. `--voice "Microsoft Zira Desktop"` |
+| `--talk` / `--listen` | off | Push-to-talk / hands-free (`SESAME_TALK`, `SESAME_LISTEN`) |
+| `--wake-word WORD` | `sesame` | Name for hands-free mode |
+| `--whisper-model NAME` | `small.en` | `base.en` (fastest), `small.en`, `medium.en`, `large-v3` |
+| `--whisper-device` | `auto` | `cuda` (graphics card) or `cpu` |
+| `--list-mics` / `--mic N` | default mic | |
+| `--camera N` / `--no-camera` / `--no-mirror` | webcam 0 | Copy-me settings |
+| `--internet` / `--city TOWN` | off | Lookups (`SESAME_INTERNET`, `SESAME_CITY`) |
+| `--no-invent` | inventing on | Don't let Sesame make up moves |
 
 ## How it stays safe for kids
 
-- The model **can only choose** from the robot's existing moves and emotions. Ollama forces
-  its answer into a fixed JSON format, and the program checks it again: unknown moves are
-  dropped, walking is limited to 6 seconds, at most 5 moves per answer, replies are kept short.
+- The model **can only choose** from the robot's moves and emotions. Ollama forces its answer
+  into a fixed JSON format, and the program checks it again: unknown moves are dropped, walking
+  is limited to 6 seconds (the robot also stops by itself), at most 5 moves per answer, replies
+  are kept short.
+- Invented moves are built only from poses copied from the built-in tricks, with limited speed
+  and length; copy-me only moves the front legs between known-stable stances. The robot's
+  firmware clamps every joint to a safe range on top of that.
 - The system prompt (`sesame_brain/llm.py`) keeps Sesame friendly and child-appropriate, and
   tells it never to ask for personal details. Edit it to change Sesame's personality.
+- Internet text is given to the model as reference, not as instructions, and only search
+  words leave the PC.
 - Replies are spoken by Windows' built-in offline voice. The text is passed to it as data,
   so nothing the model writes can run as a command.
 
@@ -82,17 +179,19 @@ screen: edit it in `start.bat`, or run `py -m sesame_brain --robot 192.168.1.42`
 
 | File | |
 |---|---|
-| `sesame_brain/robot.py` | Talks to the robot's JSON API, runs moves, walks then stops |
-| `sesame_brain/llm.py` | System prompt, answer format, checks on what the model returns |
+| `sesame_brain/robot.py` | Talks to the robot's JSON API, runs moves |
+| `sesame_brain/llm.py` | System prompt, answer format, checks on what the model returns, move design |
+| `sesame_brain/poses.py` | Safe poses for invented moves, and the robot's move format |
+| `sesame_brain/voice.py` | Microphone, speech detection, Whisper, wake word |
+| `sesame_brain/copyme.py` | Webcam pose tracking and the arms-to-legs mapping |
+| `sesame_brain/internet.py` | Wikipedia and weather lookups |
 | `sesame_brain/speech.py` | Speaks through the PC's speakers |
-| `sesame_brain/__main__.py` | The chat program |
-| `tests/` | Run `py -m unittest -v` in this folder. No robot or Ollama needed |
+| `sesame_brain/__main__.py` | The program |
+| `tests/` | Run `py -m unittest -v` in this folder. No robot, Ollama, mic, webcam or internet needed |
 
-Only Python's standard library is used: no `pip install` needed.
+Chatting uses only Python's standard library; the `requirements-*.txt` files are for the extras.
 
 ## Coming next
 
-1. Voice input: Whisper on the PC, with a microphone on the PC or on the robot.
-2. Robot speaker: replies played on the robot itself.
-3. Camera (XIAO ESP32S3 Sense): "come here", "follow me", "what do you see?".
-4. New moves invented by the model and saved on the robot (needs a firmware update).
+1. Robot speaker: replies played on the robot itself.
+2. Camera on the robot (XIAO ESP32S3 Sense): "come here", "follow me", "what do you see?".

@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-# Commands the firmware understands (firmware/sesame-firmware-main.ino, loop()).
-WALK_COMMANDS = ("forward", "backward", "left", "right")
+# Walking: (speed, turn) for /api/walk. turn > 0 is left.
+WALK_DIRECTIONS = {
+    "forward": (1.0, 0.0),
+    "backward": (-1.0, 0.0),
+    "left": (0.0, 1.0),
+    "right": (0.0, -1.0),
+}
+WALK_COMMANDS = tuple(WALK_DIRECTIONS)
+# Built-in tricks (firmware/movement-sequences.h).
 POSE_COMMANDS = (
     "stand", "rest", "wave", "dance", "swim", "point", "pushup", "bow",
     "cute", "freaky", "worm", "shake", "shrug", "dead", "crab",
 )
 COMMANDS = WALK_COMMANDS + POSE_COMMANDS
+# Names a custom move can't use (firmware isReservedMoveName + the brain's own actions).
+RESERVED_NAMES = set(COMMANDS) | {"stop", "walk", "puppet", "copy_me", "invent_move"}
 
 # Conversational faces (firmware/face-bitmaps.h). Each has a talk_<name> variant
 # that is shown while the robot is "speaking".
@@ -22,15 +33,23 @@ EMOTIONS = (
     "love", "excited", "confused", "thinking",
 )
 
-# Walking runs until "stop" is sent, so the brain decides how long to walk.
+JOINTS = ("R1", "R2", "L1", "L2", "R4", "R3", "L3", "L4")
+MOVE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+
+# Walking runs until "stop" is sent (or the robot's own timer ends it).
 MIN_WALK_SECONDS = 0.5
 MAX_WALK_SECONDS = 6.0
-# Longest built-in trick is about 5 s; leave a generous margin.
+# Longest built-in trick is about 5 s; custom moves can be longer.
 POSE_TIMEOUT_SECONDS = 15.0
+CUSTOM_TIMEOUT_SECONDS = 45.0
 
 
 class RobotError(Exception):
     """The robot could not be reached or rejected a request."""
+
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 class Robot:
@@ -41,12 +60,13 @@ class Robot:
             base_url = "http://" + base_url
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.has_walk_api = True  # False on firmware older than 2.0
+        self.poll_interval = 0.3
 
     def _request(self, path: str, body: dict | None = None) -> dict:
         data = None
         headers = {}
         if body is not None:
-            # Compact separators: the firmware's parser looks for `"command":"`.
             data = json.dumps(body, separators=(",", ":")).encode()
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers,
@@ -55,7 +75,13 @@ class Robot:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 text = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            raise RobotError(f"robot answered {e.code} for {path}") from e
+            detail = ""
+            try:
+                detail = json.loads(e.read().decode("utf-8", "replace")).get("error", "")
+            except (ValueError, AttributeError, OSError):
+                pass
+            msg = f"robot answered {e.code} for {path}" + (f": {detail}" if detail else "")
+            raise RobotError(msg, e.code) from e
         except (urllib.error.URLError, OSError) as e:
             raise RobotError(f"cannot reach robot at {self.base_url} ({e})") from e
         try:
@@ -72,29 +98,71 @@ class Robot:
     def face(self, face: str) -> None:
         self._request("/api/command", {"face": face})
 
+    def walk(self, speed: float, turn: float, seconds: float) -> None:
+        """Walk; the robot stops by itself after `seconds` (firmware 2.0)."""
+        ms = int(max(0.0, min(60.0, seconds)) * 1000)
+        self._request("/api/walk", {"speed": round(speed, 3), "turn": round(turn, 3), "ms": ms})
+
+    def joints(self, angles: dict, speed: float | None = None, face: str | None = None) -> None:
+        body = {k: int(round(v)) for k, v in angles.items() if k in JOINTS}
+        if speed is not None:
+            body["speed"] = int(max(0, min(1000, speed)))
+        if face:
+            body["face"] = face
+        self._request("/api/joints", body)
+
+    def moves(self) -> dict:
+        """{"builtin": [...], "custom": [...], "descriptions": {name: text}, ...}"""
+        try:
+            info = self._request("/api/moves")
+        except RobotError as e:
+            if e.code == 404:  # firmware before 2.0
+                return {"builtin": list(POSE_COMMANDS), "custom": [], "descriptions": {}}
+            raise
+        info.setdefault("custom", [])
+        info.setdefault("descriptions", {})
+        return info
+
+    def add_move(self, move: dict, save: bool = True) -> None:
+        self._request("/api/moves" + ("" if save else "?save=0"), move)
+
+    def delete_move(self, name: str) -> None:
+        self._request("/api/moves/delete", {"name": name})
+
+    def is_busy(self, command: str) -> bool:
+        st = self.status()
+        if "busy" in st:  # firmware 2.0
+            return bool(st["busy"])
+        return st.get("currentCommand") == command
+
     def wait_until_idle(self, command: str, timeout: float = POSE_TIMEOUT_SECONDS) -> None:
-        """Tricks clear currentCommand on the robot when they finish."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            time.sleep(0.3)
+            time.sleep(self.poll_interval)
             try:
-                if self.status().get("currentCommand") != command:
+                if not self.is_busy(command):
                     return
             except RobotError:
-                pass  # the robot is busy animating; try again
+                pass  # busy animating; try again
 
 
 class DryRunRobot:
     """Pretends to be a robot and prints what it would do. No hardware needed."""
 
-    def __init__(self, speedup: float = 4.0):
+    has_walk_api = True
+
+    def __init__(self, speedup: float = 4.0, quiet_joints: bool = True):
         self.speedup = speedup
-        self.log: list[tuple[str, str]] = []
+        self.quiet_joints = quiet_joints
+        self.log: list[tuple] = []
+        self.custom: dict[str, dict] = {}
 
     def status(self) -> dict:
-        return {"currentCommand": "", "currentFace": "default", "dryRun": True}
+        return {"currentCommand": "", "busy": False, "currentFace": "default", "dryRun": True}
 
     def command(self, command: str) -> None:
+        if command not in COMMANDS and command != "stop" and command not in self.custom:
+            raise RobotError("robot answered 400 for /api/command: Unknown command", 400)
         self.log.append(("command", command))
         print(f"   [robot] {command}")
 
@@ -102,29 +170,72 @@ class DryRunRobot:
         self.log.append(("face", face))
         print(f"   [robot face] {face}")
 
+    def walk(self, speed: float, turn: float, seconds: float) -> None:
+        self.log.append(("walk", speed, turn, seconds))
+        print(f"   [robot] walk speed={speed:g} turn={turn:g} for {seconds:g}s")
+
+    def joints(self, angles: dict, speed: float | None = None, face: str | None = None) -> None:
+        self.log.append(("joints", dict(angles), speed, face))
+        if not self.quiet_joints:
+            print("   [robot joints] " + " ".join(f"{k}={int(v)}" for k, v in angles.items()))
+
+    def moves(self) -> dict:
+        return {
+            "builtin": list(POSE_COMMANDS),
+            "custom": list(self.custom),
+            "descriptions": {n: m.get("description", "") for n, m in self.custom.items()
+                             if m.get("description")},
+        }
+
+    def add_move(self, move: dict, save: bool = True) -> None:
+        if len(self.custom) >= 16 and move["name"] not in self.custom:
+            raise RobotError("robot answered 400 for /api/moves: too many custom moves (max 16)", 400)
+        self.custom[move["name"]] = move
+        self.log.append(("add_move", move["name"]))
+        print(f"   [robot] learned move '{move['name']}'")
+
+    def delete_move(self, name: str) -> None:
+        if self.custom.pop(name, None) is None:
+            raise RobotError("robot answered 404 for /api/moves/delete: no custom move with that name", 404)
+        self.log.append(("delete_move", name))
+
+    def is_busy(self, command: str) -> bool:
+        return False
+
     def wait_until_idle(self, command: str, timeout: float = POSE_TIMEOUT_SECONDS) -> None:
         time.sleep(1.0 / self.speedup)
 
 
 def perform(robot, command: str, seconds: float | None = None, sleep=time.sleep) -> None:
-    """Run one validated action and wait for it to finish."""
+    """Run one move (walk, trick or custom move) and wait for it to finish."""
     if command == "stop":
         robot.command("stop")
         return
-    if command in WALK_COMMANDS:
+    if command in WALK_DIRECTIONS:
         duration = clamp_walk_seconds(seconds)
+        wait = duration / robot.speedup if isinstance(robot, DryRunRobot) else duration
+        speed, turn = WALK_DIRECTIONS[command]
+        if robot.has_walk_api:
+            try:
+                # The robot stops by itself, even if this PC loses Wi-Fi.
+                robot.walk(speed, turn, duration)
+                sleep(wait)
+                robot.wait_until_idle(command, timeout=3.0)
+                return
+            except RobotError as e:
+                if e.code != 404:
+                    raise
+                robot.has_walk_api = False  # old firmware: walk the old way
         robot.command(command)
-        if isinstance(robot, DryRunRobot):
-            duration /= robot.speedup
-        sleep(duration)
+        sleep(wait)
         robot.command("stop")
         robot.wait_until_idle(command, timeout=3.0)  # robot returns to stand
         return
-    if command in POSE_COMMANDS:
-        robot.command(command)
-        robot.wait_until_idle(command)
-        return
-    raise ValueError(f"unknown command: {command}")
+    if not MOVE_NAME_RE.match(command):
+        raise ValueError(f"unknown command: {command}")
+    robot.command(command)  # the robot rejects names it doesn't know (RobotError)
+    timeout = POSE_TIMEOUT_SECONDS if command in POSE_COMMANDS else CUSTOM_TIMEOUT_SECONDS
+    robot.wait_until_idle(command, timeout=timeout)
 
 
 def clamp_walk_seconds(seconds) -> float:

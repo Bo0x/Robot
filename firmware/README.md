@@ -449,13 +449,15 @@ Sets any of the joints `R1 R2 L1 L2 R3 R4 L3 L4` (others stay put). `speed` is i
 
 ```http
 GET /api/moves
-# {"walk":[...],"builtin":["rest","stand",...],"custom":["happy_hop"],"legacy":[],"saved":true}
+# {"walk":[...],"builtin":["rest","stand",...],"custom":["happy_hop"],
+#  "descriptions":{"happy_hop":"a happy little hop"},"legacy":[],"saved":true}
 
 POST /api/moves          (add or replace; saved on the robot - add ?save=0 to keep it until reboot only)
 Content-Type: application/json
 
 {
   "name": "happy_hop",
+  "description": "a happy little hop",
   "face": "excited",
   "speed": 0,
   "end": "stand",
@@ -478,6 +480,7 @@ Then play it like any trick: `{"command": "happy_hop"}`, `/cmd?pose=happy_hop`, 
 | Field | Meaning |
 |---|---|
 | `name` | 1-24 characters: lowercase letters, digits, `_`, `-`. Can't reuse a built-in name. |
+| `description` | Optional, up to 120 characters. Sesame Brain reads it to know what the move does. |
 | `face`, `faceMode` | Optional face at the start; mode `loop`, `once` or `boomerang` |
 | `speed` | Optional, degrees/second (0 = as fast as possible, like the built-in tricks) |
 | `end` | `stand` (default: stand up and idle) or `stay` |

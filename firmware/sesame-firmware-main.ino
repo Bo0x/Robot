@@ -754,7 +754,16 @@ void handleMoves() {
       if (i) json += ",";
       json += "\"" + jsonEscape(String(customMoves[i].name.c_str())) + "\"";
     }
-    json += "],\"legacy\":[";
+    json += "],\"descriptions\":{";
+    bool firstDesc = true;
+    for (size_t i = 0; i < customMoves.size(); i++) {
+      if (customMoves[i].description.empty()) continue;
+      if (!firstDesc) json += ",";
+      firstDesc = false;
+      json += "\"" + jsonEscape(String(customMoves[i].name.c_str())) + "\":\"" +
+              jsonEscape(String(customMoves[i].description.c_str())) + "\"";
+    }
+    json += "},\"legacy\":[";
     for (int i = 0; LEGACY_MOVES[i].name != nullptr; i++) {
       if (i) json += ",";
       json += "\"" + jsonEscape(String(LEGACY_MOVES[i].name)) + "\"";

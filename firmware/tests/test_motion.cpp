@@ -327,6 +327,9 @@ static void testCustomMoves() {
                    mv, err));  // 400 s long
   CHECK(err.find("too long") != std::string::npos);
   CHECK(!parseMove("{\"name\":\"x\",\"evil\":1,\"steps\":[{\"R1\":90}]}", mv, err));
+  CHECK(parseMove("{\"name\":\"desc\",\"description\":\"a little hop\",\"steps\":[{\"R1\":90}]}", mv, err));
+  CHECK(mv.description == "a little hop");
+  CHECK(!parseMove("{\"name\":\"desc\",\"description\":5,\"steps\":[{\"R1\":90}]}", mv, err));
 }
 
 static void testJson() {

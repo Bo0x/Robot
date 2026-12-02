@@ -1,31 +1,45 @@
 """Sesame Brain: chat with the robot using a local AI model.
 
 Run from the brain/ folder:
-    python -m sesame_brain                       # robot at sesame-robot.local
-    python -m sesame_brain --robot 192.168.4.1   # robot's own Wi-Fi network
+    python -m sesame_brain                       # robot at sesame-robot.local, type to chat
+    python -m sesame_brain --talk                # press Enter and speak
+    python -m sesame_brain --listen              # hands-free: "Sesame, do a dance!"
+    python -m sesame_brain --internet --city Lyon
     python -m sesame_brain --dry-run             # no robot needed
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
+import queue
 import sys
+import threading
 import time
 
 from . import speech
+from .internet import Internet
 from .llm import DEFAULT_MODEL, DEFAULT_OLLAMA_URL, Brain, LLMError, Plan
-from .robot import (COMMANDS, EMOTIONS, WALK_COMMANDS, DryRunRobot, Robot,
+from .robot import (COMMANDS, EMOTIONS, MOVE_NAME_RE, DryRunRobot, Robot,
                     RobotError, perform)
 
 HELP = """Type a sentence and Sesame will answer and move. Commands:
-  /moves            list the robot's moves
-  /do <move> [sec]  run a move directly, e.g. /do forward 2
-  /face <emotion>   show a face, e.g. /face love
-  /stop             stop moving
-  /status           show the robot's status
-  /reset            forget the conversation
-  /quit             leave (Ctrl+C also stops the robot)"""
+  /moves              list the robot's moves (built-in and learned)
+  /do <move> [sec]    run a move directly, e.g. /do forward 2
+  /face <emotion>     show a face, e.g. /face love
+  /copyme [sec]       Sesame copies your arms through the webcam (Q to stop)
+  /invent <idea>      make up a new move, e.g. /invent a sleepy stretch
+  /forget <move>      delete a learned move from the robot
+  /internet on|off    allow Wikipedia and weather lookups
+  /stop               stop moving
+  /status             show the robot's status
+  /reset              forget the conversation
+  /quit               leave (Ctrl+C also stops the robot)"""
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def parse_args(argv=None):
@@ -37,11 +51,46 @@ def parse_args(argv=None):
                    help=f"Ollama model (default: {DEFAULT_MODEL})")
     p.add_argument("--ollama", default=os.environ.get("OLLAMA_HOST_URL", DEFAULT_OLLAMA_URL),
                    help=f"Ollama address (default: {DEFAULT_OLLAMA_URL})")
-    p.add_argument("--no-voice", action="store_true", help="don't speak replies through the PC speakers")
-    p.add_argument("--voice", default=os.environ.get("SESAME_VOICE"),
+
+    g = p.add_argument_group("speaking (PC speakers)")
+    g.add_argument("--no-voice", action="store_true", help="don't speak replies out loud")
+    g.add_argument("--voice", default=os.environ.get("SESAME_VOICE"),
                    help="Windows voice name to use (see --list-voices)")
-    p.add_argument("--list-voices", action="store_true", help="list installed Windows voices and exit")
+    g.add_argument("--list-voices", action="store_true", help="list installed Windows voices and exit")
+
+    g = p.add_argument_group("listening (microphone, needs requirements-voice.txt)")
+    g.add_argument("--talk", action="store_true", default=_env_flag("SESAME_TALK"),
+                   help="push-to-talk: press Enter on an empty line, then speak")
+    g.add_argument("--listen", action="store_true", default=_env_flag("SESAME_LISTEN"),
+                   help='hands-free: always listening for "Sesame, ..."')
+    g.add_argument("--wake-word", default=os.environ.get("SESAME_WAKE_WORD", "sesame"),
+                   help="word that starts a request in hands-free mode (default: sesame)")
+    g.add_argument("--whisper-model", default=os.environ.get("SESAME_WHISPER_MODEL", "small.en"),
+                   help="speech recognition model: base.en, small.en (default), medium.en, large-v3")
+    g.add_argument("--whisper-device", choices=("auto", "cuda", "cpu"), default="auto",
+                   help="run speech recognition on the GPU (cuda) or CPU (default: auto)")
+    g.add_argument("--mic", type=int, default=None, help="microphone number (see --list-mics)")
+    g.add_argument("--list-mics", action="store_true", help="list microphones and exit")
+
+    g = p.add_argument_group("copy me (webcam, needs requirements-camera.txt)")
+    g.add_argument("--camera", type=int, default=int(os.environ.get("SESAME_CAMERA", "0")),
+                   help="webcam number (default: 0)")
+    g.add_argument("--no-camera", action="store_true", help="disable copy-me")
+    g.add_argument("--no-mirror", action="store_true",
+                   help="copy-me: your left arm moves the robot's left leg (default: like a mirror)")
+
+    g = p.add_argument_group("internet (off unless enabled)")
+    g.add_argument("--internet", action="store_true", default=_env_flag("SESAME_INTERNET"),
+                   help="allow Wikipedia and weather lookups")
+    g.add_argument("--city", default=os.environ.get("SESAME_CITY"),
+                   help="town for weather questions, e.g. Lyon")
+
+    p.add_argument("--no-invent", action="store_true", help="don't let Sesame make up new moves")
     return p.parse_args(argv)
+
+
+def camera_available() -> bool:
+    return all(importlib.util.find_spec(m) is not None for m in ("cv2", "mediapipe"))
 
 
 def connect_robot(args):
@@ -50,8 +99,8 @@ def connect_robot(args):
         return DryRunRobot()
     robot = Robot(args.robot)
     try:
-        robot.status()
-        print(f"Robot found at {robot.base_url}")
+        st = robot.status()
+        print(f"Robot found at {robot.base_url} (firmware {st.get('firmware', 'before 2.0')})")
         return robot
     except RobotError as e:
         print(f"! {e}")
@@ -60,66 +109,287 @@ def connect_robot(args):
         return DryRunRobot()
 
 
-def safe(fn, *a):
-    try:
-        fn(*a)
-    except RobotError as e:
-        print(f"   ! {e}")
+class Session:
+    def __init__(self, args, robot, brain: Brain):
+        self.args = args
+        self.robot = robot
+        self.brain = brain
+        self.voice_on = not args.no_voice and speech.available()
+        self.stop_event = threading.Event()
+        self.events: queue.Queue = queue.Queue()
+        self.listener = None   # voice.HandsFreeListener
+        self.mic = None
+        self.detector = None
+        self.transcriber = None
 
+    # -- small helpers -----------------------------------------------------
 
-def act_out(robot, plan: Plan, voice_on: bool, voice: str | None):
-    print(f"Sesame: {plan.say}")
-    if plan.say:
-        safe(robot.face, "talk_" + plan.emotion)
-        if voice_on:
-            speech.speak(plan.say, voice)
-        else:
-            time.sleep(min(3.0, 0.3 + 0.25 * len(plan.say.split())))
-    safe(robot.face, plan.emotion)
-    for action in plan.actions:
-        label = action.command + (f" {action.seconds:g}s" if action.seconds else "")
-        print(f"   -> {label}")
+    def safe(self, fn, *a, **kw):
         try:
-            perform(robot, action.command, action.seconds)
+            return fn(*a, **kw)
         except RobotError as e:
             print(f"   ! {e}")
-            break
+            return None
 
+    def refresh_moves(self) -> None:
+        try:
+            info = self.robot.moves()
+        except RobotError:
+            return
+        self.brain.set_custom_moves(info.get("custom", []), info.get("descriptions", {}))
 
-def handle_slash(line: str, robot, brain: Brain) -> bool:
-    """Returns False when the user wants to quit."""
-    parts = line[1:].split()
-    cmd, rest = (parts[0].lower(), parts[1:]) if parts else ("help", [])
-    if cmd in ("quit", "exit", "q"):
-        return False
-    if cmd == "moves":
-        print("Moves:", ", ".join(COMMANDS))
-        print("Emotions:", ", ".join(EMOTIONS))
-    elif cmd == "do" and rest and rest[0] in COMMANDS:
-        seconds = rest[1] if len(rest) > 1 else None
+    def say(self, text: str, emotion: str = "happy") -> None:
+        print(f"Sesame: {text}")
+        if not text:
+            return
+        self.safe(self.robot.face, "talk_" + emotion)
+        if self.voice_on:
+            if self.listener:
+                self.listener.pause()  # don't hear ourselves
+            try:
+                speech.speak(text, self.args.voice)
+            finally:
+                if self.listener:
+                    self.listener.resume()
+        else:
+            time.sleep(min(3.0, 0.3 + 0.25 * len(text.split())))
+
+    def emergency_stop(self) -> None:
+        """Called from the voice thread when someone says "stop"."""
+        self.stop_event.set()
+        print("\n   (heard: stop)")
+        self.safe(self.robot.command, "stop")
+
+    def wait(self, seconds: float) -> None:
+        self.stop_event.wait(seconds)
+
+    # -- doing things ----------------------------------------------------
+
+    def act_out(self, plan: Plan) -> None:
+        self.say(plan.say, plan.emotion)
+        self.safe(self.robot.face, plan.emotion)
+        for action in plan.actions:
+            if self.stop_event.is_set():
+                break
+            label = action.command + (f" {action.seconds:g}s" if action.seconds else "")
+            print(f"   -> {label}")
+            try:
+                if action.command == "invent_move":
+                    self.invent(action.name, action.idea)
+                elif action.command == "copy_me":
+                    self.copy_me(action.seconds or 60)
+                else:
+                    perform(self.robot, action.command, action.seconds, sleep=self.wait)
+            except RobotError as e:
+                print(f"   ! {e}")
+                break
+        if self.listener:
+            self.listener.stay_awake()
+
+    def invent(self, name: str, idea: str) -> None:
+        print("   (designing a new move...)")
+        self.safe(self.robot.face, "thinking")
         try:
-            perform(robot, rest[0], seconds)
-        except RobotError as e:
-            print(f"! {e}")
-    elif cmd == "do":
-        print("Unknown move. Type /moves to see them.")
-    elif cmd == "face" and rest and (rest[0] in EMOTIONS or rest[0].removeprefix("talk_") in EMOTIONS):
-        safe(robot.face, rest[0])
-    elif cmd == "face":
-        print("Unknown emotion. Type /moves to see them.")
-    elif cmd == "stop":
-        safe(robot.command, "stop")
-    elif cmd == "status":
+            design = self.brain.design_move(name, idea)
+        except LLMError as e:
+            print(f"   ! {e}")
+            return
+        steps = ", ".join(f"{pose} {ms}ms" for pose, ms in design.steps)
+        print(f"   new move '{design.name}': {design.description}")
+        print(f"     [{steps}] x{design.repeat}")
         try:
-            print(robot.status())
+            self.robot.add_move(design.to_robot_json())
         except RobotError as e:
+            print(f"   ! {e}")
+            if "too many" in str(e):
+                print("   My memory is full! Delete a move with /forget <name> (see /moves).")
+            return
+        self.refresh_moves()
+        perform(self.robot, design.name, sleep=self.wait)
+
+    def copy_me(self, seconds: float) -> None:
+        if self.args.no_camera:
+            print("   ! copy-me is disabled (--no-camera)")
+            return
+        from .copyme import CopyMeError, run_copy_me
+        try:
+            run_copy_me(self.robot, seconds=seconds, camera=self.args.camera,
+                        mirror=not self.args.no_mirror, should_stop=self.stop_event.is_set)
+        except CopyMeError as e:
+            print(f"   ! {e}")
+
+    # -- input -----------------------------------------------------------
+
+    def start_voice(self) -> bool:
+        from . import voice
+        try:
+            print(f"Loading speech recognition ({self.args.whisper_model}; the first time it downloads)...")
+            self.transcriber = voice.Transcriber(self.args.whisper_model, self.args.whisper_device)
+            print(f"   speech recognition on the {self.transcriber.device.upper()}")
+            self.mic = voice.Microphone(self.args.mic)
+            self.mic.start()
+            self.detector = voice.SpeechDetector()
+        except voice.VoiceError as e:
             print(f"! {e}")
-    elif cmd == "reset":
-        brain.history.clear()
-        print("Conversation forgotten.")
-    else:
-        print(HELP)
-    return True
+            return False
+        if self.args.listen:
+            self.listener = voice.HandsFreeListener(
+                self.mic, self.transcriber,
+                on_text=lambda t: self.events.put(("voice", t)),
+                on_stop=self.emergency_stop,
+                wake_word=self.args.wake_word,
+            )
+            self.listener.start()
+        else:
+            self.mic.pause()  # only record while push-to-talk is active
+        return True
+
+    def record_and_transcribe(self) -> str:
+        from . import voice
+        self.mic.resume()
+        self.safe(self.robot.face, "happy")
+        print("   (listening... speak now)")
+        try:
+            audio = voice.record_utterance(self.mic, self.detector)
+        finally:
+            self.mic.pause()
+        if audio is None:
+            print("   (I didn't hear anything)")
+            return ""
+        print("   (understanding...)")
+        text = self.transcriber.transcribe(audio)
+        if voice.is_stop(text):
+            self.safe(self.robot.command, "stop")
+            return ""
+        return text
+
+    def keyboard_thread(self) -> None:
+        while True:
+            try:
+                line = input()
+            except (EOFError, KeyboardInterrupt):
+                self.events.put(("quit", ""))
+                return
+            self.events.put(("typed", line))
+
+    def next_input(self) -> tuple[str, str]:
+        if self.listener:
+            while True:
+                try:
+                    return self.events.get(timeout=0.5)  # a timeout keeps Ctrl+C working on Windows
+                except queue.Empty:
+                    continue
+                except KeyboardInterrupt:
+                    return ("quit", "")
+        prompt = "You (Enter = talk): " if self.mic else "You: "
+        try:
+            line = input(prompt)
+        except (EOFError, KeyboardInterrupt):
+            return ("quit", "")
+        if self.mic and not line.strip():
+            return ("voice", self.record_and_transcribe() or "\0")
+        return ("typed", line)
+
+    # -- main loop -------------------------------------------------------
+
+    def handle_text(self, text: str, source: str) -> None:
+        if source == "voice":
+            if text == "":
+                self.say("Yes?", "happy")
+                return
+            print(f"You (voice): {text}")
+        self.stop_event.clear()
+        self.safe(self.robot.face, "thinking")
+        plan = self.brain.ask(text, on_lookup=lambda p: self.say(p.say or "Let me check!", "thinking"))
+        self.act_out(plan)
+
+    def run(self) -> None:
+        if self.listener:
+            threading.Thread(target=self.keyboard_thread, daemon=True).start()
+            print(f'Listening! Say "{self.args.wake_word.capitalize()}, ..." or type. '
+                  'Saying "stop" always stops the robot.')
+        while True:
+            kind, text = self.next_input()
+            if kind == "quit":
+                break
+            text = text.strip() if kind == "typed" else text
+            if (kind == "typed" and not text) or text == "\0":
+                continue
+            try:
+                if kind == "typed" and text.startswith("/"):
+                    if not self.handle_slash(text):
+                        break
+                    continue
+                self.handle_text(text, kind)
+            except LLMError as e:
+                print(f"! {e}")
+                self.safe(self.robot.face, "confused")
+            except KeyboardInterrupt:
+                print("\nStopping.")
+                self.safe(self.robot.command, "stop")
+                if self.listener:
+                    break  # the keyboard thread already ended
+
+    def handle_slash(self, line: str) -> bool:
+        """Returns False when the user wants to quit."""
+        parts = line[1:].split()
+        cmd, rest = (parts[0].lower(), parts[1:]) if parts else ("help", [])
+        self.stop_event.clear()
+        if cmd in ("quit", "exit", "q"):
+            return False
+        if cmd == "moves":
+            self.refresh_moves()
+            print("Moves:", ", ".join(COMMANDS))
+            for name, desc in self.brain.custom_moves.items():
+                print(f"Learned: {name}" + (f" - {desc}" if desc else ""))
+            print("Emotions:", ", ".join(EMOTIONS))
+        elif cmd == "do" and rest and (rest[0] in COMMANDS or rest[0] in self.brain.custom_moves):
+            seconds = rest[1] if len(rest) > 1 else None
+            self.safe(perform, self.robot, rest[0], seconds, sleep=self.wait)
+        elif cmd == "do":
+            print("Unknown move. Type /moves to see them.")
+        elif cmd == "face" and rest and (rest[0] in EMOTIONS or rest[0].removeprefix("talk_") in EMOTIONS):
+            self.safe(self.robot.face, rest[0])
+        elif cmd == "face":
+            print("Unknown emotion. Type /moves to see them.")
+        elif cmd == "copyme":
+            seconds = 60.0
+            if rest:
+                try:
+                    seconds = max(5.0, min(600.0, float(rest[0])))
+                except ValueError:
+                    pass
+            self.copy_me(seconds)
+        elif cmd == "invent":
+            self.invent("", " ".join(rest) or "a fun new move")
+        elif cmd == "forget" and rest:
+            name = rest[0].lower()
+            if name in COMMANDS or not MOVE_NAME_RE.match(name):
+                print("Only learned moves can be forgotten.")
+            else:
+                try:
+                    self.robot.delete_move(name)
+                    print(f"Forgot '{name}'.")
+                except RobotError as e:
+                    print(f"! {e}")
+                self.refresh_moves()
+        elif cmd == "internet":
+            if rest and rest[0].lower() in ("on", "off"):
+                on = rest[0].lower() == "on"
+                self.brain.internet = Internet(self.args.city) if on else None
+            print("Internet lookups are " + ("ON (Wikipedia, weather)" if self.brain.internet else "OFF"))
+        elif cmd == "stop":
+            self.safe(self.robot.command, "stop")
+        elif cmd == "status":
+            st = self.safe(self.robot.status)
+            if st is not None:
+                print(st)
+        elif cmd == "reset":
+            self.brain.history.clear()
+            print("Conversation forgotten.")
+        else:
+            print(HELP)
+        return True
 
 
 def main(argv=None) -> int:
@@ -128,10 +398,19 @@ def main(argv=None) -> int:
         voices = speech.list_voices()
         print("\n".join(voices) if voices else "No Windows voices found (Windows only).")
         return 0
+    if args.list_mics:
+        from .voice import list_microphones
+        mics = list_microphones()
+        print("\n".join(mics) if mics else "No microphones found (or requirements-voice.txt not installed).")
+        return 0
 
-    voice_on = not args.no_voice and speech.available()
     robot = connect_robot(args)
-    brain = Brain(model=args.model, ollama_url=args.ollama)
+    camera = not args.no_camera and camera_available()
+    brain = Brain(model=args.model, ollama_url=args.ollama,
+                  internet=Internet(args.city) if args.internet else None,
+                  camera=camera, can_invent=not args.no_invent)
+    session = Session(args, robot, brain)
+    session.refresh_moves()
 
     print(f"Loading {args.model} in Ollama (the first time can take a minute)...")
     try:
@@ -140,32 +419,21 @@ def main(argv=None) -> int:
         print(f"! {e}")
         return 1
 
+    if (args.talk or args.listen) and not session.start_voice():
+        print("! Continuing with typing only.")
+    print("Internet lookups: " + ("ON" if brain.internet else "off (start with --internet to allow)"))
+    if not camera and not args.no_camera:
+        print("Copy-me: off (pip install -r requirements-camera.txt to enable)")
     print("Ready! Type /help for commands.\n")
-    safe(robot.face, "happy")
-    while True:
-        try:
-            line = input("You: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not line:
-            continue
-        try:
-            if line.startswith("/"):
-                if not handle_slash(line, robot, brain):
-                    break
-                continue
-            safe(robot.face, "thinking")
-            plan = brain.ask(line)
-            act_out(robot, plan, voice_on, args.voice)
-        except LLMError as e:
-            print(f"! {e}")
-            safe(robot.face, "confused")
-        except KeyboardInterrupt:
-            print("\nStopping.")
-            safe(robot.command, "stop")
-
-    safe(robot.command, "stop")
+    session.safe(robot.face, "happy")
+    try:
+        session.run()
+    finally:
+        session.safe(robot.command, "stop")
+        if session.listener:
+            session.listener.stop()
+        if session.mic:
+            session.mic.stop()
     print("Bye!")
     return 0
 

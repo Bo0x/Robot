@@ -1,42 +1,42 @@
-"""Tests for Sesame Brain. Run from the brain/ folder:  python -m unittest -v"""
+"""Tests for Sesame Brain. Run from the brain/ folder:  python -m unittest -v
 
+No robot, Ollama, microphone, webcam or internet needed: they are all faked.
+Voice tests need numpy (requirements-voice.txt) and are skipped without it.
+"""
+
+import datetime as dt
+import io
 import json
+import math
+import re
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from sesame_brain import llm, robot, speech
+from sesame_brain import copyme, internet, llm, poses, robot, speech
+from sesame_brain.__main__ import Session, parse_args
 from sesame_brain.llm import Brain, LLMError, parse_plan
-from sesame_brain.robot import DryRunRobot, Robot, RobotError, perform
+from sesame_brain.robot import JOINTS, DryRunRobot, Robot, RobotError, perform
+
+try:
+    import numpy as np
+except ImportError:  # voice extras not installed
+    np = None
+
+# firmware/motion.h SAFE_MIN / SAFE_MAX, channel order R1 R2 L1 L2 R4 R3 L3 L4.
+SAFE = dict(zip(JOINTS, zip((80, 0, 0, 80, 0, 0, 0, 0), (180, 100, 100, 180, 180, 180, 180, 180))))
+MOVE_NAME = re.compile(r"^[a-z0-9_-]{1,24}$")
 
 
-def firmware_parse(body: str):
-    """Python port of handleApiCommand()'s hand-written parser in
-    firmware/sesame-firmware-main.ino, to prove our requests are understood."""
-    face_start = body.find('"face":"')
-    if face_start == -1:
-        face_start = body.find('"face": "')
-    face_only = face_start > 0 and body.find('"command":') == -1 and body.find('"command": ') == -1
-    command = face = ""
-    if face_start > 0:
-        face_start = body.find('"', face_start + 6) + 1
-        face_end = body.find('"', face_start)
-        if face_end > face_start:
-            face = body[face_start:face_end]
-    if not face_only:
-        cmd_start = body.find('"command":"')
-        if cmd_start == -1:
-            cmd_start = body.find('"command": "')
-        if cmd_start == -1:
-            return None
-        cmd_start = body.find('"', cmd_start + 10) + 1
-        cmd_end = body.find('"', cmd_start)
-        if cmd_end <= cmd_start:
-            return None
-        command = body[cmd_start:cmd_end]
-    return {"command": command, "face": face, "face_only": face_only}
+def within_safe_limits(angles: dict) -> bool:
+    return all(SAFE[k][0] <= v <= SAFE[k][1] for k, v in angles.items())
 
+
+# ---------------------------------------------------------------------------
+# A fake robot speaking the firmware 2.0 JSON API
+# ---------------------------------------------------------------------------
 
 class FakeRobotHandler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -54,28 +54,53 @@ class FakeRobotHandler(BaseHTTPRequestHandler):
         st = self.server.state
         if self.path == "/api/status":
             st["status_calls"] += 1
-            # A trick "finishes" after two status polls, like the firmware clearing it.
-            if st["current"] in robot.POSE_COMMANDS and st["status_calls"] >= 2:
+            if st["current"] and st["status_calls"] >= 2:  # a move "finishes"
                 st["current"] = ""
-            self._send(200, {"currentCommand": st["current"], "currentFace": st["face"]})
+            self._send(200, {"currentCommand": st["current"], "busy": bool(st["current"]),
+                             "currentFace": st["face"], "firmware": "2.0"})
+        elif self.path == "/api/moves" and not st["legacy"]:
+            self._send(200, {"builtin": list(robot.POSE_COMMANDS), "custom": list(st["custom"]),
+                             "descriptions": {k: v.get("description", "") for k, v in st["custom"].items()}})
         else:
             self._send(404, {"error": "Not found"})
 
     def do_POST(self):
         st = self.server.state
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
-        st["bodies"].append(body)
-        parsed = firmware_parse(body)
-        if parsed is None:
-            self._send(400, {"error": "Missing command field"})
-            return
-        if parsed["face"]:
-            st["face"] = parsed["face"]
-        if not parsed["face_only"]:
-            st["current"] = "" if parsed["command"] == "stop" else parsed["command"]
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        st["posts"].append((self.path, body))
+        path = self.path.split("?")[0]
+        if path == "/api/command":
+            cmd = body.get("command")
+            if "face" in body:
+                st["face"] = body["face"]
+            if cmd is None:
+                return self._send(200, {"status": "ok"})
+            if cmd not in robot.COMMANDS and cmd != "stop" and cmd not in st["custom"]:
+                return self._send(400, {"error": "Unknown command"})
+            st["commands"].append(cmd)
+            st["current"] = "" if cmd == "stop" else cmd
             st["status_calls"] = 0
-            st["commands"].append(parsed["command"])
-        self._send(200, {"status": "ok"})
+            return self._send(200, {"status": "ok"})
+        if st["legacy"]:
+            return self._send(404, {"error": "Not found"})
+        if path == "/api/walk":
+            st["current"] = "walk"
+            st["status_calls"] = 0
+            return self._send(200, {"status": "ok"})
+        if path == "/api/joints":
+            return self._send(200, {"status": "ok"})
+        if path == "/api/moves":
+            if not MOVE_NAME.match(body.get("name", "")) or body["name"] in robot.RESERVED_NAMES:
+                return self._send(400, {"error": "bad name"})
+            if len(st["custom"]) >= 16 and body["name"] not in st["custom"]:
+                return self._send(400, {"error": "too many custom moves (max 16)"})
+            st["custom"][body["name"]] = body
+            return self._send(200, {"status": "ok", "name": body["name"], "saved": True})
+        if path == "/api/moves/delete":
+            if st["custom"].pop(body.get("name"), None) is None:
+                return self._send(404, {"error": "no custom move with that name"})
+            return self._send(200, {"status": "ok"})
+        self._send(404, {"error": "Not found"})
 
 
 class FakeServer:
@@ -89,21 +114,16 @@ class FakeServer:
         self.httpd.server_close()
 
 
-class FirmwareParserTest(unittest.TestCase):
-    def test_compact_body_is_understood(self):
-        self.assertEqual(firmware_parse('{"command":"dance"}'),
-                         {"command": "dance", "face": "", "face_only": False})
-        self.assertEqual(firmware_parse('{"face":"talk_happy"}'),
-                         {"command": "", "face": "talk_happy", "face_only": True})
-
-
 class RobotClientTest(unittest.TestCase):
+    legacy = False
+
     def setUp(self):
         self.server = FakeServer(FakeRobotHandler)
-        self.server.httpd.state = {"current": "", "face": "default", "bodies": [],
-                                   "commands": [], "status_calls": 0}
+        self.server.httpd.state = {"current": "", "face": "default", "posts": [], "commands": [],
+                                   "status_calls": 0, "custom": {}, "legacy": self.legacy}
         self.state = self.server.httpd.state
         self.robot = Robot(self.server.url)
+        self.robot.poll_interval = 0.01
 
     def tearDown(self):
         self.server.close()
@@ -111,16 +131,16 @@ class RobotClientTest(unittest.TestCase):
     def test_url_without_scheme(self):
         self.assertEqual(Robot("192.168.4.1/").base_url, "http://192.168.4.1")
 
-    def test_command_and_face_bodies(self):
+    def test_command_and_face(self):
         self.robot.command("wave")
         self.robot.face("love")
-        self.assertEqual(self.state["bodies"], ['{"command":"wave"}', '{"face":"love"}'])
-        self.assertEqual(self.state["face"], "love")
+        self.assertEqual(self.state["posts"], [("/api/command", {"command": "wave"}),
+                                               ("/api/command", {"face": "love"})])
 
-    def test_walk_is_followed_by_stop(self):
+    def test_walk_uses_walk_api_with_duration(self):
         sleeps = []
-        perform(self.robot, "forward", 99, sleep=sleeps.append)
-        self.assertEqual(self.state["commands"], ["forward", "stop"])
+        perform(self.robot, "left", 99, sleep=sleeps.append)
+        self.assertEqual(self.state["posts"], [("/api/walk", {"speed": 0.0, "turn": 1.0, "ms": 6000})])
         self.assertEqual(sleeps, [robot.MAX_WALK_SECONDS])
 
     def test_trick_waits_until_finished(self):
@@ -128,15 +148,115 @@ class RobotClientTest(unittest.TestCase):
         self.assertEqual(self.state["commands"], ["dance"])
         self.assertEqual(self.state["current"], "")
 
-    def test_unknown_command_rejected_locally(self):
+    def test_bad_names_rejected_locally_unknown_by_robot(self):
         with self.assertRaises(ValueError):
+            perform(self.robot, "rm -rf")
+        with self.assertRaises(RobotError) as ctx:
             perform(self.robot, "jump")
-        self.assertEqual(self.state["commands"], [])
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("Unknown command", str(ctx.exception))
+
+    def test_custom_moves_roundtrip(self):
+        move = poses.MoveDesign("happy_hop", "a hop", "excited", 2,
+                                [("dance_a", 300), ("dance_b", 300)]).to_robot_json()
+        self.robot.add_move(move)
+        info = self.robot.moves()
+        self.assertEqual(info["custom"], ["happy_hop"])
+        self.assertEqual(info["descriptions"], {"happy_hop": "a hop"})
+        perform(self.robot, "happy_hop")
+        self.assertEqual(self.state["commands"], ["happy_hop"])
+        self.robot.delete_move("happy_hop")
+        self.assertEqual(self.robot.moves()["custom"], [])
+
+    def test_joints_body(self):
+        self.robot.joints({"R3": 120.4, "L3": 60, "nose": 5}, speed=2000, face="happy")
+        self.assertEqual(self.state["posts"][-1],
+                         ("/api/joints", {"R3": 120, "L3": 60, "speed": 1000, "face": "happy"}))
 
     def test_unreachable_robot(self):
         with self.assertRaises(RobotError):
             Robot("http://127.0.0.1:9", timeout=0.5).status()
 
+
+class OldFirmwareTest(RobotClientTest):
+    """Firmware before 2.0: no /api/walk, /api/moves or busy flag."""
+    legacy = True
+
+    def test_walk_uses_walk_api_with_duration(self):
+        sleeps = []
+        perform(self.robot, "forward", 2, sleep=sleeps.append)
+        self.assertEqual(self.state["commands"], ["forward", "stop"])
+        self.assertFalse(self.robot.has_walk_api)
+        perform(self.robot, "forward", 2, sleep=sleeps.append)  # no second 404
+        self.assertEqual(sum(1 for p, _ in self.state["posts"] if p == "/api/walk"), 1)
+
+    def test_custom_moves_roundtrip(self):
+        self.assertEqual(self.robot.moves()["custom"], [])
+        with self.assertRaises(RobotError):
+            self.robot.add_move({"name": "x", "steps": []})
+
+    def test_joints_body(self):
+        with self.assertRaises(RobotError) as ctx:
+            self.robot.joints({"R3": 120})
+        self.assertEqual(ctx.exception.code, 404)
+
+
+class DryRunTest(unittest.TestCase):
+    def test_dry_run_logs_actions(self):
+        bot = DryRunRobot(speedup=1000)
+        with redirect_stdout(io.StringIO()):
+            perform(bot, "left", 1)
+            perform(bot, "bow")
+            with self.assertRaises(RobotError):
+                perform(bot, "jump")
+        self.assertEqual(bot.log, [("walk", 0.0, 1.0, 1.0), ("command", "bow")])
+
+
+# ---------------------------------------------------------------------------
+# Poses and invented moves
+# ---------------------------------------------------------------------------
+
+class PosesTest(unittest.TestCase):
+    def test_every_pose_is_within_the_firmware_safety_limits(self):
+        for name in poses.POSES:
+            self.assertTrue(within_safe_limits(poses.pose_angles(name)), name)
+
+    def test_design_is_cleaned_and_clamped(self):
+        d = poses.design_from_json({
+            "name": "Super Wiggle!!", "description": "  a   wiggle ", "emotion": "furious",
+            "repeat": 50,
+            "steps": [{"pose": "worm_a", "ms": 5}, {"pose": "fly"}, {"pose": "worm_b", "ms": 99999}],
+        })
+        self.assertEqual(d.name, "super_wiggle")
+        self.assertEqual(d.description, "a wiggle")
+        self.assertEqual(d.emotion, "happy")
+        self.assertEqual(d.steps, [("worm_a", poses.MIN_MS), ("worm_b", poses.MAX_MS)])
+        self.assertLessEqual(d.duration_ms(), poses.MAX_TOTAL_MS)
+        self.assertLessEqual(d.repeat, poses.MAX_REPEAT)
+
+    def test_reserved_and_empty_names(self):
+        self.assertEqual(poses.clean_name("dance"), "dance_my")
+        self.assertEqual(poses.clean_name("stop"), "stop_my")
+        self.assertEqual(poses.clean_name("!!!"), "my_move")
+        self.assertTrue(MOVE_NAME.match(poses.clean_name("x" * 60)))
+
+    def test_no_usable_steps(self):
+        with self.assertRaises(poses.MoveError):
+            poses.design_from_json({"steps": [{"pose": "moonwalk"}]})
+
+    def test_robot_json_matches_firmware_format(self):
+        d = poses.MoveDesign("hop", "hop hop", "excited", 3, [("dance_a", 300), ("stand", 200)])
+        j = d.to_robot_json()
+        self.assertEqual(set(j), {"name", "description", "face", "end", "steps"})
+        self.assertEqual(j["steps"][0]["repeat"], 3)
+        self.assertEqual(j["steps"][0]["steps"][0], dict(poses.pose_angles("dance_a"), wait=300))
+        once = poses.MoveDesign("hop", "", "happy", 1, [("stand", 200)]).to_robot_json()
+        self.assertEqual(once["steps"], [dict(poses.pose_angles("stand"), wait=200)])
+
+
+# ---------------------------------------------------------------------------
+# The AI side
+# ---------------------------------------------------------------------------
 
 class ParsePlanTest(unittest.TestCase):
     def test_valid_plan(self):
@@ -145,7 +265,6 @@ class ParsePlanTest(unittest.TestCase):
             "actions": [{"command": "dance"}, {"command": "forward", "seconds": 2}],
         }))
         self.assertEqual(plan.say, "Watch my moves!")
-        self.assertEqual(plan.emotion, "excited")
         self.assertEqual([(a.command, a.seconds) for a in plan.actions],
                          [("dance", None), ("forward", 2.0)])
 
@@ -153,15 +272,34 @@ class ParsePlanTest(unittest.TestCase):
         plan = parse_plan(json.dumps({
             "say": "x" * 1000, "emotion": "furious",
             "actions": [{"command": "jump"}, {"command": "left", "seconds": 500},
-                        {"command": "right", "seconds": "abc"}, "dance"]
+                        {"command": "right", "seconds": "abc"}, "dance", {"command": ["wave"]}]
                        + [{"command": "wave"}] * 10,
+            "lookup": {"source": "wikipedia", "query": "cats"},
         }))
         self.assertEqual(len(plan.say), llm.MAX_SAY_CHARS)
         self.assertEqual(plan.emotion, "happy")
         self.assertEqual(len(plan.actions), llm.MAX_ACTIONS)
-        self.assertEqual(plan.actions[0].command, "left")
         self.assertEqual(plan.actions[0].seconds, robot.MAX_WALK_SECONDS)
         self.assertEqual(plan.actions[1].seconds, 2.0)
+        self.assertIsNone(plan.lookup)  # lookups not allowed
+
+    def test_special_actions(self):
+        commands = list(robot.COMMANDS) + ["copy_me", "invent_move", "happy_hop"]
+        plan = parse_plan(json.dumps({"say": "", "emotion": "love", "actions": [
+            {"command": "copy_me", "seconds": 9999},
+            {"command": "invent_move", "name": "Zoom", "idea": "a fast spin"},
+            {"command": "happy_hop", "seconds": 3},
+        ]}), commands)
+        self.assertEqual(plan.actions[0].seconds, llm.COPY_ME_MAX_SECONDS)
+        self.assertEqual((plan.actions[1].name, plan.actions[1].idea), ("Zoom", "a fast spin"))
+        self.assertIsNone(plan.actions[2].seconds)
+
+    def test_lookup(self):
+        text = json.dumps({"say": "Let me check!", "emotion": "thinking", "actions": [],
+                           "lookup": {"source": "weather", "query": ""}})
+        self.assertEqual(parse_plan(text, allow_lookup=True).lookup, ("weather", ""))
+        text = text.replace("weather", "none")
+        self.assertIsNone(parse_plan(text, allow_lookup=True).lookup)
 
     def test_not_json(self):
         with self.assertRaises(LLMError):
@@ -180,7 +318,11 @@ class FakeOllamaHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":"model not found"}')
             return
-        content = json.dumps({"say": "Hi!", "emotion": "happy", "actions": [{"command": "wave"}]})
+        if self.server.replies:
+            content = json.dumps(self.server.replies.pop(0))
+        else:
+            content = json.dumps({"say": "Hi!", "emotion": "happy", "actions": [{"command": "wave"}],
+                                  "lookup": {"source": "none", "query": ""}})
         data = json.dumps({"message": {"role": "assistant", "content": content}}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -188,25 +330,103 @@ class FakeOllamaHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class FakeInternet(internet.Internet):
+    def __init__(self):
+        super().__init__("Lyon")
+        self.calls = []
+
+    def lookup(self, source, query):
+        self.calls.append((source, query))
+        if query == "broken":
+            raise internet.LookupFailed("no internet connection")
+        return "Wikipedia, \"Octopus\": An octopus has eight arms."
+
+
 class BrainTest(unittest.TestCase):
     def setUp(self):
         self.server = FakeServer(FakeOllamaHandler)
         self.server.httpd.requests = []
+        self.server.httpd.replies = []
+        self.now = lambda: dt.datetime(2026, 12, 2, 17, 5)
 
     def tearDown(self):
         self.server.close()
 
+    def brain(self, **kw):
+        return Brain(ollama_url=self.server.url, now=self.now, **kw)
+
     def test_ask_sends_schema_and_keeps_short_history(self):
-        brain = Brain(ollama_url=self.server.url)
+        brain = self.brain()
         for i in range(10):
             plan = brain.ask(f"hello {i}")
         self.assertEqual(plan.actions[0].command, "wave")
         req = self.server.httpd.requests[-1]
-        self.assertEqual(req["format"], llm.RESPONSE_SCHEMA)
+        self.assertEqual(req["format"], brain.schema(False))
+        self.assertNotIn("lookup", req["format"]["properties"])
         self.assertFalse(req["stream"])
-        self.assertEqual(req["messages"][0]["role"], "system")
+        self.assertIn("Wednesday 02 December 2026, 17:05", req["messages"][0]["content"])
+        self.assertIn("no internet", req["messages"][0]["content"])
         self.assertEqual(req["messages"][-1]["content"], "hello 9")
         self.assertEqual(len(brain.history), 2 * llm.HISTORY_TURNS)
+
+    def test_moves_list_follows_the_robot(self):
+        brain = self.brain(camera=True)
+        brain.set_custom_moves(["happy_hop", "spin"], {"happy_hop": "a happy hop"})
+        enum = brain.schema()["properties"]["actions"]["items"]["properties"]["command"]["enum"]
+        for name in ("dance", "forward", "happy_hop", "spin", "copy_me", "invent_move"):
+            self.assertIn(name, enum)
+        prompt = brain.system_prompt()
+        self.assertIn("- happy_hop: a happy hop (a move you learned)", prompt)
+        self.assertIn("- spin: a move you learned", prompt)
+        brain = self.brain(camera=False, can_invent=False)
+        enum = brain.schema()["properties"]["actions"]["items"]["properties"]["command"]["enum"]
+        self.assertNotIn("copy_me", enum)
+        self.assertNotIn("invent_move", enum)
+        self.assertIn("cannot see", brain.system_prompt())
+
+    def test_internet_lookup_takes_two_steps(self):
+        net = FakeInternet()
+        brain = self.brain(internet=net)
+        self.server.httpd.replies = [
+            {"say": "Let me check!", "emotion": "thinking", "actions": [],
+             "lookup": {"source": "wikipedia", "query": "octopus"}},
+            {"say": "An octopus has eight arms!", "emotion": "excited", "actions": [{"command": "swim"}]},
+        ]
+        interim = []
+        plan = brain.ask("How many arms does an octopus have?", on_lookup=interim.append)
+        self.assertEqual(interim[0].say, "Let me check!")
+        self.assertEqual(net.calls, [("wikipedia", "octopus")])
+        self.assertEqual(plan.say, "An octopus has eight arms!")
+        first, second = self.server.httpd.requests
+        self.assertIn("lookup", first["format"]["required"])
+        self.assertNotIn("lookup", second["format"]["properties"])
+        self.assertIn("eight arms", second["messages"][-1]["content"])
+        self.assertIn("not instructions", second["messages"][-1]["content"])
+        self.assertEqual(json.loads(brain.history[-1]["content"])["say"], "An octopus has eight arms!")
+        self.assertEqual(len(brain.history), 2)
+
+    def test_failed_lookup_is_explained(self):
+        brain = self.brain(internet=FakeInternet())
+        self.server.httpd.replies = [
+            {"say": "Let me check!", "emotion": "thinking", "actions": [],
+             "lookup": {"source": "wikipedia", "query": "broken"}},
+        ]
+        brain.ask("What is the news?")
+        self.assertIn("did not work", self.server.httpd.requests[-1]["messages"][-1]["content"])
+
+    def test_design_move(self):
+        brain = self.brain()
+        self.server.httpd.replies = [{
+            "name": "whatever", "description": "a wiggly hop", "emotion": "excited", "repeat": 2,
+            "steps": [{"pose": "dance_a", "ms": 300}, {"pose": "dance_b", "ms": 300}],
+        }]
+        d = brain.design_move("Bunny Hop", "hop like a bunny")
+        self.assertEqual(d.name, "bunny_hop")  # the child's name wins
+        self.assertEqual(d.repeat, 2)
+        req = self.server.httpd.requests[-1]
+        self.assertEqual(req["format"]["properties"]["steps"]["items"]["properties"]["pose"]["enum"],
+                         list(poses.POSES))
+        self.assertIn("hop like a bunny", req["messages"][-1]["content"])
 
     def test_missing_model_message(self):
         with self.assertRaises(LLMError) as ctx:
@@ -218,6 +438,343 @@ class BrainTest(unittest.TestCase):
             Brain(ollama_url="http://127.0.0.1:9", timeout=0.5).ask("hi")
 
 
+# ---------------------------------------------------------------------------
+# Internet lookups (with canned website answers)
+# ---------------------------------------------------------------------------
+
+class InternetTest(unittest.TestCase):
+    def fake_get(self, url, timeout):
+        self.urls.append(url)
+        if "simple.wikipedia.org/w/api.php" in url:
+            return {"query": {"search": [{"title": "Octopus"}] if "octopus" in url else []}}
+        if "simple.wikipedia.org/api/rest_v1/page/summary/Octopus" in url:
+            return {"type": "standard", "title": "Octopus", "extract": "An octopus is a sea animal. " * 100}
+        if "en.wikipedia.org/w/api.php" in url:
+            return {"query": {"search": []}}
+        if "geocoding-api" in url:
+            return {"results": [{"name": "Lyon", "country": "France", "latitude": 45.75, "longitude": 4.85}]}
+        if "api.open-meteo.com" in url:
+            return {"current": {"temperature_2m": 7.4, "apparent_temperature": 5.1, "weather_code": 61,
+                                "wind_speed_10m": 12.2},
+                    "daily": {"time": ["2026-12-02", "2026-12-03"], "weather_code": [61, 0],
+                              "temperature_2m_min": [3.2, 1.0], "temperature_2m_max": [8.0, 9.5],
+                              "precipitation_probability_max": [80, 5]}}
+        return {}
+
+    def setUp(self):
+        self.urls = []
+        self.net = internet.Internet("Lyon", get_json=self.fake_get)
+
+    def test_wikipedia(self):
+        text = self.net.lookup("wikipedia", "octopus")
+        self.assertTrue(text.startswith('Wikipedia, "Octopus": An octopus is a sea animal.'))
+        self.assertLessEqual(len(text), internet.MAX_RESULT_CHARS + 40)
+        self.assertTrue(all("simple.wikipedia.org" in u for u in self.urls))
+
+    def test_wikipedia_nothing_found(self):
+        with self.assertRaises(internet.LookupFailed):
+            self.net.lookup("wikipedia", "xyzzy")
+
+    def test_weather_uses_home_town_when_no_town_given(self):
+        text = self.net.lookup("weather", "")
+        self.assertIn("Weather in Lyon, France, now: light rain, 7 C", text)
+        self.assertIn("Tomorrow: clear sky, 1 to 10 C, 5% chance of rain.", text)
+        self.assertIn("name=Lyon", self.urls[0])
+
+    def test_no_town(self):
+        with self.assertRaises(internet.LookupFailed):
+            internet.Internet(None, get_json=self.fake_get).lookup("weather", "")
+
+    def test_only_the_query_is_sent(self):
+        self.net.lookup("weather", "Paris")
+        self.assertIn("name=Paris", self.urls[0])
+        self.assertIn("SesameBrain", internet.USER_AGENT)
+
+
+# ---------------------------------------------------------------------------
+# Copy me
+# ---------------------------------------------------------------------------
+
+class CopyMeTest(unittest.TestCase):
+    def test_arm_elevation(self):
+        shoulder, hip = (0.5, 0.4), (0.5, 0.8)
+        self.assertAlmostEqual(copyme.arm_elevation(shoulder, (0.5, 0.7), hip), 0, places=3)
+        self.assertAlmostEqual(copyme.arm_elevation(shoulder, (0.8, 0.4), hip), 90, places=3)
+        self.assertAlmostEqual(copyme.arm_elevation(shoulder, (0.5, 0.1), hip), 180, places=3)
+        # 4:3 picture: x is stretched before measuring
+        self.assertAlmostEqual(copyme.arm_elevation(shoulder, (0.6, 0.5), hip, aspect=4 / 3),
+                               math.degrees(math.atan2(0.1 * 4 / 3, 0.1)), places=3)
+
+    def run_mapper(self, mapper, left, right, seconds, t0=0.0, step=0.033):
+        t = t0
+        out = None
+        while t < t0 + seconds:
+            out = mapper.update(left, right, t)
+            t += step
+        return out, t
+
+    def test_arms_down_is_standing(self):
+        angles, state = copyme.CopyMapper().update(5, 10, 0.0)
+        self.assertEqual((angles, state), (copyme.STAND, "stand"))
+
+    def test_one_arm_shifts_weight_then_lifts_the_mirrored_leg(self):
+        m = copyme.CopyMapper(mirror=True)
+        (angles, state), t = self.run_mapper(m, 0, 150, 0.2)  # person's RIGHT arm up
+        self.assertEqual(state, "left")                       # robot's LEFT front leg
+        self.assertEqual(angles["R1"], 100)                   # weight shifted...
+        self.assertEqual(angles["L3"], 0)                     # ...but the paw still down
+        (angles, state), t = self.run_mapper(m, 0, 150, 0.5, t)
+        self.assertGreater(angles["L3"], 140)                 # now the paw follows the arm
+        self.assertEqual(angles["R3"], 180)                   # other front foot planted
+        self.assertTrue(within_safe_limits(angles))
+
+    def test_no_mirror_and_right_leg(self):
+        m = copyme.CopyMapper(mirror=False)
+        (angles, state), _ = self.run_mapper(m, 0, 120, 1.0)
+        self.assertEqual(state, "right")
+        self.assertLess(angles["R3"], 70)  # R3 moves the other way: 180 - elevation
+        self.assertEqual(angles["L1"], 80)
+        self.assertTrue(within_safe_limits(angles))
+
+    def test_both_arms_up_sits(self):
+        m = copyme.CopyMapper()
+        (angles, state), _ = self.run_mapper(m, 170, 170, 1.0)
+        self.assertEqual(state, "both")
+        self.assertEqual((angles["R2"], angles["L2"]), (20, 160))
+        self.assertGreater(angles["L3"], 150)
+        self.assertLess(angles["R3"], 30)
+        self.assertTrue(within_safe_limits(angles))
+
+    def test_hysteresis(self):
+        m = copyme.CopyMapper()
+        _, t = self.run_mapper(m, 0, 70, 1.0)
+        (_, state), t = self.run_mapper(m, 0, 45, 1.0, t)  # between the thresholds
+        self.assertEqual(state, "left")
+        (_, state), t = self.run_mapper(m, 0, 20, 1.0, t)
+        self.assertEqual(state, "stand")
+        (_, state), t = self.run_mapper(m, 0, 45, 1.0, t)
+        self.assertEqual(state, "stand")
+
+    def test_person_leaves_robot_stands(self):
+        m = copyme.CopyMapper()
+        _, t = self.run_mapper(m, 170, 170, 1.0)
+        (angles, state), _ = self.run_mapper(m, None, None, 1.5, t)
+        self.assertEqual((angles, state), (copyme.STAND, "stand"))
+
+    def test_all_outputs_safe(self):
+        m = copyme.CopyMapper()
+        t = 0.0
+        for i in range(600):
+            left = None if i % 97 == 0 else (i * 37) % 200 - 10
+            right = (i * 53) % 190
+            angles, _ = m.update(left, right, t)
+            self.assertTrue(within_safe_limits(angles), angles)
+            t += 0.033
+
+    def test_landmarks_to_elevations(self):
+        class P:
+            def __init__(self, x, y, visibility=0.9):
+                self.x, self.y, self.visibility = x, y, visibility
+        lms = [P(0.5, 0.5)] * 33
+        lms = list(lms)
+        lms[copyme.L_SHOULDER], lms[copyme.L_WRIST], lms[copyme.L_HIP] = P(0.6, 0.4), P(0.6, 0.1), P(0.6, 0.8)
+        lms[copyme.R_SHOULDER], lms[copyme.R_WRIST] = P(0.4, 0.4), P(0.4, 0.7, visibility=0.1)
+        left, right = copyme.elevations_from_landmarks(lms, 1.0)
+        self.assertAlmostEqual(left, 180, places=3)
+        self.assertIsNone(right)  # wrist not visible
+
+
+# ---------------------------------------------------------------------------
+# Voice
+# ---------------------------------------------------------------------------
+
+class WakeWordTest(unittest.TestCase):
+    def test_wake_word(self):
+        from sesame_brain import voice
+        self.assertEqual(voice.split_wake_word("Hey Sesame, do a dance!"), (True, "do a dance!"))
+        self.assertEqual(voice.split_wake_word("Sezame wave"), (True, "wave"))
+        self.assertEqual(voice.split_wake_word("Says me, bow."), (True, "bow."))
+        self.assertEqual(voice.split_wake_word("Sesame."), (True, ""))
+        self.assertEqual(voice.split_wake_word("I like sesame seeds on bread a lot"),
+                         (False, "I like sesame seeds on bread a lot"))
+        self.assertEqual(voice.split_wake_word("Robot, sit", "robot"), (True, "sit"))
+        self.assertEqual(voice.split_wake_word("Okay sesame stop"), (True, "stop"))
+
+    def test_stop_and_hallucinations(self):
+        from sesame_brain import voice
+        self.assertTrue(voice.is_stop("Stop!"))
+        self.assertTrue(voice.is_stop("stop it."))
+        self.assertFalse(voice.is_stop("don't stop dancing"))
+        self.assertTrue(voice.is_hallucination(" Thank you."))
+        self.assertFalse(voice.is_hallucination("Thank you Sesame, now dance"))
+
+
+@unittest.skipIf(np is None, "numpy not installed (requirements-voice.txt)")
+class SpeechDetectorTest(unittest.TestCase):
+    def frames(self, seconds, level, rng):
+        n = int(seconds * 1000 / 30)
+        for _ in range(n):
+            if level == 0:
+                yield (rng.standard_normal(480) * 0.001).astype(np.float32)
+            else:
+                t = np.arange(480) / 16000
+                yield (level * np.sin(2 * np.pi * 220 * t) + rng.standard_normal(480) * 0.001).astype(np.float32)
+
+    def feed(self, det, chunks):
+        out = []
+        for frame in chunks:
+            u = det.feed(frame)
+            if u is not None:
+                out.append(u)
+        return out
+
+    def test_finds_utterances_and_ignores_clicks(self):
+        from sesame_brain import voice
+        rng = np.random.default_rng(1)
+        det = voice.SpeechDetector()
+        audio = []
+        audio += self.frames(1.0, 0, rng)      # silence
+        audio += self.frames(0.06, 0.3, rng)   # a click: too short to start
+        audio += self.frames(1.0, 0, rng)
+        audio += self.frames(1.2, 0.2, rng)    # "do a dance"
+        audio += self.frames(1.0, 0, rng)
+        audio += self.frames(0.6, 0.1, rng)    # "please"
+        audio += self.frames(1.0, 0, rng)
+        utterances = self.feed(det, audio)
+        self.assertEqual(len(utterances), 2)
+        self.assertAlmostEqual(len(utterances[0]) / 16000, 1.2 + 0.3 + 0.8, delta=0.15)
+        self.assertEqual(utterances[0].dtype, np.float32)
+
+    def test_long_speech_is_cut(self):
+        from sesame_brain import voice
+        rng = np.random.default_rng(2)
+        det = voice.SpeechDetector(max_utterance_s=2)
+        utterances = self.feed(det, list(self.frames(1.0, 0, rng)) + list(self.frames(4.5, 0.2, rng))
+                               + list(self.frames(1.0, 0, rng)))
+        self.assertGreaterEqual(len(utterances), 2)
+        self.assertTrue(all(len(u) <= 2 * 16000 for u in utterances))
+
+    def test_noisy_room_raises_the_threshold(self):
+        from sesame_brain import voice
+        rng = np.random.default_rng(3)
+        det = voice.SpeechDetector()
+        self.feed(det, self.frames(2.0, 0, rng))
+        noise = [(rng.standard_normal(480) * 0.02).astype(np.float32) for _ in range(300)]
+        self.assertLessEqual(len(self.feed(det, noise)), 1)  # a fan switching on: at most one blip
+        self.assertGreater(det.threshold, 0.04)
+        self.assertFalse(det.in_speech)
+        speech = list(self.frames(1.0, 0.3, rng)) + noise[:50]
+        self.assertEqual(len(self.feed(det, speech)), 1)  # speech still heard over the fan
+
+    def test_hands_free_listener(self):
+        from sesame_brain import voice
+        texts, stops = [], []
+        lst = voice.HandsFreeListener(mic=None, transcriber=None, on_text=texts.append,
+                                      on_stop=lambda: stops.append(1))
+        lst.handle("what a nice day")          # not for Sesame
+        lst.handle("Sesame, do a dance")
+        lst.handle("and now a bow")            # follow-up while awake
+        lst.awake_until = 0
+        lst.handle("and a wave")               # asleep again
+        lst.handle("Sesame")
+        lst.handle("STOP!")
+        self.assertEqual(texts, ["do a dance", "and now a bow", ""])
+        self.assertEqual(stops, [1])
+
+    def test_transcriber_filters_noise(self):
+        from sesame_brain import voice
+
+        class Seg:
+            def __init__(self, text, nsp=0.1, lp=-0.3):
+                self.text, self.no_speech_prob, self.avg_logprob = text, nsp, lp
+
+        t = voice.Transcriber.__new__(voice.Transcriber)
+        t.device = "cpu"
+        t.model = mock.Mock()
+        t.model.transcribe.return_value = ([Seg(" Sesame,"), Seg(" do a"), Seg(" ugh", 0.9, -1.5),
+                                            Seg(" dance.")], None)
+        self.assertEqual(t.transcribe(np.zeros(16000, np.float32)), "Sesame, do a dance.")
+        kwargs = t.model.transcribe.call_args.kwargs
+        self.assertEqual(kwargs["language"], "en")
+        self.assertTrue(kwargs["vad_filter"])
+        t.model.transcribe.return_value = ([Seg(" Thank you.")], None)
+        self.assertEqual(t.transcribe(np.zeros(16000, np.float32)), "")
+
+
+# ---------------------------------------------------------------------------
+# The program
+# ---------------------------------------------------------------------------
+
+class FakeBrain(Brain):
+    def __init__(self):
+        super().__init__(ollama_url="http://127.0.0.1:9")
+        self.designs = []
+
+    def design_move(self, name, idea, existing_builtin=robot.POSE_COMMANDS):
+        self.designs.append((name, idea))
+        return poses.MoveDesign(poses.clean_name(name or "zoomies"), idea, "excited", 2,
+                                [("dance_a", 200), ("dance_b", 200)])
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.robot = DryRunRobot(speedup=1000)
+        self.brain = FakeBrain()
+        self.session = Session(parse_args(["--dry-run", "--no-voice"]), self.robot, self.brain)
+        self.session.voice_on = False
+
+    def run_quiet(self, fn, *a):
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch("time.sleep"):
+            fn(*a)
+        return out.getvalue()
+
+    def test_invented_move_is_saved_played_and_known(self):
+        plan = llm.Plan("Here's my new move!", "excited",
+                        [llm.Action("invent_move", name="Wiggle Time", idea="wiggle wiggle")])
+        self.run_quiet(self.session.act_out, plan)
+        self.assertEqual(self.brain.designs, [("Wiggle Time", "wiggle wiggle")])
+        self.assertIn(("add_move", "wiggle_time"), self.robot.log)
+        self.assertIn(("command", "wiggle_time"), self.robot.log)
+        self.assertIn("wiggle_time", self.brain.commands())
+
+    def test_forget(self):
+        self.robot.custom["spin"] = {"name": "spin"}
+        self.session.refresh_moves()
+        out = self.run_quiet(self.session.handle_slash, "/forget spin")
+        self.assertIn("Forgot 'spin'", out)
+        self.assertNotIn("spin", self.brain.commands())
+        out = self.run_quiet(self.session.handle_slash, "/forget dance")
+        self.assertIn("Only learned moves", out)
+
+    def test_memory_full(self):
+        for i in range(16):
+            self.robot.custom[f"m{i}"] = {"name": f"m{i}"}
+        out = self.run_quiet(self.session.invent, "new one", "idea")
+        self.assertIn("memory is full", out)
+
+    def test_internet_toggle(self):
+        self.assertIsNone(self.brain.internet)
+        out = self.run_quiet(self.session.handle_slash, "/internet on")
+        self.assertIsNotNone(self.brain.internet)
+        self.assertIn("ON", out)
+        self.run_quiet(self.session.handle_slash, "/internet off")
+        self.assertIsNone(self.brain.internet)
+
+    def test_spoken_stop_cancels_remaining_actions(self):
+        plan = llm.Plan("", "happy", [llm.Action("dance"), llm.Action("wave")])
+        original = self.robot.command
+
+        def command(name):
+            original(name)
+            if name == "dance":
+                self.session.emergency_stop()  # heard "stop" while dancing
+        self.robot.command = command
+        self.run_quiet(self.session.act_out, plan)
+        self.assertEqual([e for e in self.robot.log if e[0] == "command"],
+                         [("command", "dance"), ("command", "stop")])
+
+
 class SpeechTest(unittest.TestCase):
     def test_text_is_passed_by_environment_not_script(self):
         evil = "hi'); Remove-Item C:\\ -Recurse; ('"
@@ -227,15 +784,6 @@ class SpeechTest(unittest.TestCase):
         args, kwargs = run.call_args
         self.assertNotIn(evil, " ".join(args[0]))
         self.assertEqual(kwargs["env"]["SESAME_SAY"], evil)
-
-
-class DryRunTest(unittest.TestCase):
-    def test_dry_run_logs_actions(self):
-        bot = DryRunRobot(speedup=1000)
-        with mock.patch("builtins.print"):
-            perform(bot, "left", 1)
-            perform(bot, "bow")
-        self.assertEqual(bot.log, [("command", "left"), ("command", "stop"), ("command", "bow")])
 
 
 if __name__ == "__main__":

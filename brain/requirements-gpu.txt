@@ -1,0 +1,5 @@
+# Optional: run speech recognition on an NVIDIA graphics card (faster, more accurate).
+# Without these it runs on the CPU, which also works. Install with:
+#   py -m pip install -r requirements-gpu.txt
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10

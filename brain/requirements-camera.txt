@@ -1,0 +1,5 @@
+# "Copy me" with the PC's webcam. Install with:
+#   py -m pip install -r requirements-camera.txt
+mediapipe>=0.10.14
+opencv-python>=4.8
+numpy>=1.24

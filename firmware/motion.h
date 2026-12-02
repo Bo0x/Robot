@@ -400,6 +400,7 @@ inline void gaitMix(float speed, float turn, float& dRight, float& dLeft) {
 
 struct CustomMove {
   std::string name;
+  std::string description;  // optional, shown to Sesame Brain
   std::vector<Step> steps;
   float speedDps = 0;
   uint8_t flags = 0;
@@ -528,6 +529,11 @@ inline bool parseCustomMove(const JsonValue& root, bool (*faceExists)(const char
   }
   CustomMove move;
   move.name = name->s;
+  const JsonValue* desc = root.get("description");
+  if (desc) {
+    if (!desc->isStr() || desc->s.size() > 120) { err = "description must be text, 120 characters at most"; return false; }
+    move.description = desc->s;
+  }
   const JsonValue* speed = root.get("speed");
   if (speed) {
     if (!speed->isNum() || speed->n < 0 || speed->n > 1000) { err = "speed must be 0 to 1000"; return false; }

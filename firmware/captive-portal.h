@@ -644,6 +644,8 @@ function loadMyMoves() {
       const b = document.createElement('button');
       b.className = 'btn-pose';
       b.textContent = m.name.replace(/[_-]/g, ' ');  // textContent: names are user data
+      const desc = (d.descriptions || {})[m.name];
+      if (desc) b.title = desc;  // shown on hover
       b.onclick = () => pose(m.name);
       row.appendChild(b);
       if (m.custom) {
