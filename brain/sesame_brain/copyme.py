@@ -175,11 +175,12 @@ def elevations_from_landmarks(lms, aspect: float):
     return out[0], out[1]
 
 
-def open_camera(cv2, camera):
-    """A webcam on this PC (a number) or the robot's own camera (an http:// address)."""
+def open_camera(cv2, camera, rotate: int = 0):
+    """A webcam on this PC (a number) or the robot's own camera (an http:// address,
+    its picture turned clockwise by `rotate` degrees)."""
     if isinstance(camera, str) and camera.startswith("http"):
         from .head import CameraStream
-        cap = CameraStream(camera, cv2)
+        cap = CameraStream(camera, cv2, rotate=rotate)
         if not cap.isOpened():
             raise CopyMeError(f"cannot see through the robot's camera ({cap.error})")
         return cap
@@ -193,10 +194,11 @@ def open_camera(cv2, camera):
 
 
 def run_copy_me(robot, seconds: float = 60.0, camera: int | str = 0, mirror: bool = True,
-                show: bool = True, should_stop=None, log=print) -> None:
+                show: bool = True, should_stop=None, log=print, rotate: int = 0) -> None:
     """Copy the person in front of the camera until time runs out, Q/Esc is
     pressed in the preview window, or should_stop() returns True.
-    camera: a webcam number, or the robot's camera stream address (head.py)."""
+    camera: a webcam number, or the robot's camera stream address (head.py),
+    whose picture is turned clockwise by `rotate` degrees."""
     try:
         import cv2
         import mediapipe as mp
@@ -205,7 +207,7 @@ def run_copy_me(robot, seconds: float = 60.0, camera: int | str = 0, mirror: boo
     from .robot import RobotError
 
     model = ensure_model(log)
-    cap = open_camera(cv2, camera)
+    cap = open_camera(cv2, camera, rotate)
 
     vision = mp.tasks.vision
     options = vision.PoseLandmarkerOptions(

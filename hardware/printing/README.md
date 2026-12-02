@@ -29,6 +29,7 @@ Note: There are 3 different top cover styles currently available. **Enclosed v91
 | Internal Frame | No                | [Internal-Frame-v121.stl](stl/Internal-Frame-v121.stl) |
 | Bottom Cover   | No                | [Bottom-Cover-v121.stl](stl/Bottom-Cover-v121.stl)     |
 | Top Cover      | Yes               | [Top Covers](stl/top-covers/)                          |
+| Camera + microphone pod (optional) | No | [Sesame Head pod](sesame-head/), with a matching cat top cover |
 
 ### Top Cover Settings (Original Style)
 

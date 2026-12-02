@@ -901,8 +901,9 @@ show what is left. At most 40 clips, 512 KB each.
 ## Eyes and Ears (Optional)
 
 A camera and microphone for the robot, so Sesame Brain's PC can be in another room: a XIAO
-ESP32S3 Sense on the front of the robot, powered from the 5 V rail, with its own small firmware
-in [sesame-head/](sesame-head/README.md). It talks to the PC over Wi-Fi, so nothing changes in
+ESP32S3 Sense in a small printed pod on top of the robot, just behind the cat ears
+([the pod and its cat top cover](../hardware/printing/sesame-head/README.md)), powered from the
+5 V rail, with its own small firmware in [sesame-head/](sesame-head/README.md). It talks to the PC over Wi-Fi, so nothing changes in
 this firmware.
 
 ## Serial Console

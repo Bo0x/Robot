@@ -19,6 +19,9 @@
 #include <esp_camera.h>
 #include <driver/i2s.h>
 #include "head-config.h"
+#if CAMERA_ROTATE != 0 && CAMERA_ROTATE != 90 && CAMERA_ROTATE != 180 && CAMERA_ROTATE != 270
+#error "CAMERA_ROTATE must be 0, 90, 180 or 270 (head-config.h)"
+#endif
 #include "head-util.h"
 
 #define HEAD_FIRMWARE "1.0"
@@ -303,6 +306,7 @@ void handleStatus() {
   json += ",\"camera\":" + String(cameraFailed ? "false" : "true");
   json += ",\"cameraStreaming\":" + String(cameraStreaming ? "true" : "false");
   json += ",\"key\":" + String(String(HEAD_KEY).length() ? "true" : "false");
+  json += ",\"rotate\":" + String(CAMERA_ROTATE);
   json += ",\"micPort\":" + String(MIC_PORT) + ",\"cameraPort\":" + String(CAMERA_PORT);
   json += ",\"rssi\":" + String(WiFi.RSSI()) + "}";
   server.sendHeader("Access-Control-Allow-Origin", "*");
@@ -318,12 +322,15 @@ void handleRoot() {
   String page =
       "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
       "<title>Sesame Head</title><style>body{font-family:sans-serif;background:#222;color:#eee;"
-      "text-align:center;margin:16px}img{width:100%;max-width:640px;border-radius:8px;background:#000}"
+      "text-align:center;margin:16px}img{width:100%;max-width:640px;border-radius:8px;background:#000;"
+      "transform:rotate(" + String(CAMERA_ROTATE) + "deg)}"
+      ".side{max-width:420px;margin:90px auto}"
       "#bar{height:14px;background:#333;border-radius:7px;max-width:640px;margin:8px auto}"
       "#lvl{height:14px;width:0;background:#ff8c42;border-radius:7px}</style></head><body>"
       "<h3>Sesame's eyes and ears</h3>"
       "<p><button onclick=\"document.getElementById('cam').src='http://" + host + ":81/stream" + keyArg() +
-      "'\">Show the camera</button></p><img id=cam alt=''>"
+      "'\">Show the camera</button></p><img id=cam alt=''" +
+      String(CAMERA_ROTATE % 180 ? " class=side" : "") + ">"
       "<p>Microphone level (talk or clap):</p><div id=bar><div id=lvl></div></div>"
       "<p id=info></p><script>setInterval(()=>fetch('/status').then(r=>r.json()).then(d=>{"
       "document.getElementById('lvl').style.width=d.micLevel+'%';"

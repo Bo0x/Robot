@@ -355,10 +355,12 @@ class Session:
             return
         from .copyme import CopyMeError, run_copy_me
         camera = self.args.camera
+        rotate = 0
         if camera is None:
             camera = self.head.stream_url() if self.head else 0
+            rotate = self.head.rotate if self.head else 0
         try:
-            run_copy_me(self.robot, seconds=seconds, camera=camera,
+            run_copy_me(self.robot, seconds=seconds, camera=camera, rotate=rotate,
                         mirror=not self.args.no_mirror, should_stop=self.stop_event.is_set)
         except CopyMeError as e:
             print(f"   ! {e}")

@@ -46,6 +46,7 @@ class Head:
         self.http_port = http_port
         self.mic_port = mic_port
         self.camera_port = camera_port
+        self.rotate = 0  # CAMERA_ROTATE on the head (read by status())
 
     def _query(self) -> str:
         return "?" + urllib.parse.urlencode({"key": self.key}) if self.key else ""
@@ -59,6 +60,8 @@ class Head:
             raise HeadError(f"cannot reach the robot's eyes and ears at {self.host} ({e})") from e
         if not isinstance(data, dict) or not data.get("head"):
             raise HeadError(f"{self.host} is not a Sesame head")
+        rotate = data.get("rotate", 0)
+        self.rotate = rotate if rotate in (0, 90, 180, 270) else 0
         return data
 
     def stream_url(self) -> str:
@@ -238,15 +241,17 @@ class NetworkMicrophone:
 
 class CameraStream:
     """The robot's camera for copy-me: read() returns (ok, BGR image) like
-    cv2.VideoCapture, always the most recent picture."""
+    cv2.VideoCapture, always the most recent picture, turned clockwise by
+    `rotate` degrees (how the board sits in its pod: CAMERA_ROTATE)."""
 
-    def __init__(self, url: str, cv2=None, timeout: float = 5.0):
+    def __init__(self, url: str, cv2=None, timeout: float = 5.0, rotate: int = 0):
         parts = urllib.parse.urlsplit(url)
         self.host = parts.hostname or ""
         self.port = parts.port or 80
         self.path = parts.path + (f"?{parts.query}" if parts.query else "")
         self.cv2 = cv2
         self.timeout = timeout
+        self.rotate = rotate
         self._latest: bytes | None = None
         self._seq = 0
         self._read_seq = 0
@@ -284,7 +289,12 @@ class CameraStream:
             return False, None
         np = __import__("numpy")
         image = self.cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), self.cv2.IMREAD_COLOR)
-        return image is not None, image
+        if image is None:
+            return False, None
+        turn = {90: "ROTATE_90_CLOCKWISE", 180: "ROTATE_180", 270: "ROTATE_90_COUNTERCLOCKWISE"}
+        if self.rotate in turn:
+            image = self.cv2.rotate(image, getattr(self.cv2, turn[self.rotate]))
+        return True, image
 
     def release(self) -> None:
         self._quit.set()

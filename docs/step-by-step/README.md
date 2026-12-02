@@ -118,7 +118,14 @@ eight servos.
 
 Follow [hardware/printing/README.md](../../hardware/printing/README.md): 11 parts, PLA, 8-10%
 infill, 2 walls, honeycomb. The joints, internal frame and bottom cover need no supports; the
-top cover does (the **Enclosed v91** style is recommended). About 150-250 g of filament.
+top cover does. About 150-250 g of filament.
+
+For the camera and microphone, print the **cat** top cover with the slot for them already cut,
+[Top-Cover-Cat-v100-Head.stl](../../hardware/printing/sesame-head/Top-Cover-Cat-v100-Head.stl),
+instead of the normal one, and the small
+[Sesame-Head-Pod.stl](../../hardware/printing/sesame-head/Sesame-Head-Pod.stl) that holds the
+board (no supports). Print the pod first and check the board fits it
+([details](../../hardware/printing/sesame-head/README.md)).
 
 ### 2.2 Get the code onto your PC
 
@@ -220,7 +227,7 @@ short wires (or a breadboard). It is much easier to fix things now.
    with 30 AWG wire. If you bought the 470 µF capacitor, solder it across the amplifier's VIN
    and GND (the stripe is the − side, to GND). Keep the speaker wires away from the servo wires.
 3. **Eyes and ears:** two wires from the XIAO's **5V** and **GND** pins to the 5 V and ground
-   rails. Leave them long enough to reach the front of the top cover.
+   rails. Leave them long enough to reach the top of the cover, just behind the ears.
 4. **Battery level (optional):** battery + (after the switch) → 100 kΩ → GPIO **3**, and
    GPIO 3 → 33 kΩ → GND. Then set `#define BATTERY_ADC_PIN 3` in `board-config.h`.
 
@@ -235,15 +242,19 @@ Follow the [Build Guide](../build-guide/README.md) phases 3 and 4, then **Calibr
 2. Mount the four side motors in the internal frame and the electronics in the cavity
    (notch = front, USB port = back).
 3. **Fit the speaker:** a 28 mm speaker tucks in beside the electronics. Fix it with hot glue
-   or double-sided foam tape, facing a gap in the shell so the sound can get out (or drill a
-   few 2 mm holes in the top cover above it). Hot glue or tape also holds the small amplifier
+   or double-sided foam tape, facing a gap in the shell (the wire channel at the side) so the
+   sound can get out. Keep it clear of the space under the camera pod. Hot glue or tape also holds the small amplifier
    board; make sure its pins can't touch anything metal.
-4. **Fit the eyes and ears** on the front of the top cover, above the face screen:
-   - Camera **tilted up about 25°**: the robot is low, and copy-me needs to see the kids'
-     arms from 1.5-3 m away. Check the picture on `http://sesame-head.local` and adjust.
-   - The microphone hole on the Sense board facing forward, not covered.
-   - Hot glue, foam tape or a small printed holder. The wires and antenna cable go through a
-     small hole in the cover; stick the flat antenna inside the cover.
+4. **Fit the eyes and ears** in their pod, just behind the cat ears
+   ([details and pictures](../../hardware/printing/sesame-head/README.md)):
+   - Slide the board into the pod from the top: camera out of the front window, USB-C plug at
+     the top.
+   - Run the 5V/GND wires and the antenna cable down the back of the pod, through the notch in
+     the slot. Stick the flat antenna inside the cover, behind the pod.
+   - Push the pod into the slot in the cover until its rims rest on top; a few dots of hot glue
+     from inside hold it. Don't cover its vents (that's how the microphone hears).
+   - On `http://sesame-head.local`, check the picture and turn it the right way up with
+     `CAMERA_ROTATE` / `CAMERA_VFLIP` / `CAMERA_HMIRROR` in `head-config.h`.
 5. **Calibrate with the joints off** (the motor shafts must turn freely): flash
    `firmware/debugging-firmware/sesame-motor-tester.ino` and follow
    [motor-testing/README.md](../../motor-testing/README.md): test each motor, then `REST` and

@@ -49,17 +49,16 @@ a metre or two.
 
 - **Power:** the XIAO's **5V** pin to the robot's 5 V rail, **GND** to the ground rail. That's
   all; it talks to the PC by Wi-Fi, not to the robot's board.
-- **Where:** on the front of the top cover, above the face screen, like a forehead. Hold it with
-  a drop of hot glue, double-sided foam tape, or a small printed holder. Run the two wires and
-  the antenna cable through a small hole drilled in the cover, and stick the flat antenna inside
-  the cover.
-- **Tilt the camera up about 25°.** The robot is close to the floor. Pointing straight ahead,
-  it would see the kids' legs. Tilted up, it sees their arms from about 1.5-3 m away, which is
-  what copy-me needs. Check the picture on the head's page and adjust.
-- **Microphone:** the small hole of the microphone on the Sense board must face forward, not
-  be covered by glue or plastic. Keep it as far as you can from the servos.
-- Picture upside down or mirrored? Set `CAMERA_VFLIP` / `CAMERA_HMIRROR` in head-config.h and
-  flash again.
+- **Where:** in the printed **pod**, half sunk into the top cover just behind the cat ears:
+  print [the pod and the matching cat top cover](../../hardware/printing/sesame-head/README.md),
+  which has the slot already cut. The camera looks forward over the face, **tilted up 25°**:
+  the robot is close to the floor, and pointing straight ahead it would see the kids' legs.
+  Tilted up, it sees their arms from about 1.5-3 m away, which is what copy-me needs.
+- **Antenna:** stuck inside the cover, on the ceiling behind the pod.
+- **Microphone:** it stays in the pod, which is open at the front and has vents; don't cover
+  them with glue.
+- Picture sideways, upside down or mirrored? Set `CAMERA_ROTATE`, `CAMERA_VFLIP` or
+  `CAMERA_HMIRROR` in head-config.h and flash again.
 
 ## Use it
 

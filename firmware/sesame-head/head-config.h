@@ -22,5 +22,8 @@
 
 // Turn the picture the right way up, depending on how the board is mounted.
 // Check on the head's web page (http://sesame-head.local).
+// CAMERA_ROTATE: 0, 90, 180 or 270 degrees clockwise (sideways pictures; the
+// PC turns them). CAMERA_VFLIP / CAMERA_HMIRROR: 1 to flip or mirror it.
+#define CAMERA_ROTATE    0
 #define CAMERA_VFLIP     0
 #define CAMERA_HMIRROR   0

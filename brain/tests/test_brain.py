@@ -1267,12 +1267,15 @@ class ClipInstallTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class FakeHeadHandler(BaseHTTPRequestHandler):
+    extra: dict = {}
+
     def log_message(self, *a):
         pass
 
     def do_GET(self):
         if self.path == "/status":
-            data = json.dumps({"head": True, "firmware": "1.0", "mic": True, "micLevel": 3}).encode()
+            data = json.dumps({"head": True, "firmware": "1.0", "mic": True, "micLevel": 3,
+                               **self.extra}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -1454,6 +1457,38 @@ class HeadTest(unittest.TestCase):
         finally:
             cam.release()
         self.assertIn("GET /stream?key=k1", fake.requests[-1])
+
+    def test_camera_turned_the_right_way(self):
+        from sesame_brain import head
+        fake = self.fake(frames=[b"\xff\xd8pic\xff\xd9"])
+        h = fake.head()
+        h.status()
+        self.assertEqual(h.rotate, 0)
+        with mock.patch.object(FakeHeadHandler, "extra", {"rotate": 90}):
+            h.status()
+        self.assertEqual(h.rotate, 90)
+        with mock.patch.object(FakeHeadHandler, "extra", {"rotate": 45}):
+            h.status()
+        self.assertEqual(h.rotate, 0)  # not a quarter turn: ignored
+
+        cv2 = mock.Mock()
+        cv2.imdecode.return_value = "upright"
+        cv2.rotate.return_value = "turned"
+        cam = head.CameraStream(h.stream_url(), cv2, rotate=90)
+        try:
+            ok, image = cam.read()
+        finally:
+            cam.release()
+        self.assertTrue(ok)
+        self.assertEqual(image, "turned")
+        cv2.rotate.assert_called_once_with("upright", cv2.ROTATE_90_CLOCKWISE)
+
+        session = Session(parse_args(["--dry-run"]), DryRunRobot(), FakeBrain())
+        h.rotate = 90
+        session.head = h
+        with mock.patch("sesame_brain.copyme.run_copy_me") as run:
+            session.copy_me(10)
+        self.assertEqual(run.call_args.kwargs["rotate"], 90)
 
     def test_camera_refused(self):
         from sesame_brain import copyme, head
