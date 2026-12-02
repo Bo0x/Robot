@@ -14,6 +14,9 @@ set SESAME_INTERNET=0
 rem Your town, for "what's the weather like?"
 set SESAME_CITY=
 
+rem About how old the children are (Sesame picks easier or harder words).
+set SESAME_AGE=7
+
 cd /d "%~dp0"
 where py >nul 2>nul
 if %errorlevel%==0 (

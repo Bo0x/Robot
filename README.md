@@ -129,6 +129,7 @@ The Companion App works with robots running the latest firmware with network mod
 ### Sesame Brain
 A local AI companion that runs on your PC (Ollama, no cloud account) and talks to the robot over Wi-Fi:
 *   **Chat and move:** type or speak, and Sesame answers, shows emotions and does its tricks.
+*   **Jokes, riddles, songs and stories:** funny and kid-friendly, with a safety filter on everything it says.
 *   **Voice input:** push-to-talk or hands-free ("Sesame, do a dance!") with Whisper on the PC.
 *   **Copy me:** the webcam follows your arms and Sesame copies them with its front legs.
 *   **Invents moves:** makes up new moves from safe poses and saves them on the robot.

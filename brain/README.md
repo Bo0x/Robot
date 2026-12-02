@@ -9,6 +9,8 @@ Sesame: Watch my moves!              (talking face, then it dances)
 You: Make up a new dance called robot boogie!
 Sesame: Ooh, here's my robot boogie! (designs it, saves it on the robot, does it)
 You: Copy me!                        (the webcam watches your arms; Sesame copies them)
+You: Tell me a joke!
+Sesame: What do you call a dog magician? ... A labracadabrador!   (ba-dum-tss)
 ```
 
 Type or speak a sentence. The model picks a short reply, an emotion for the face and up
@@ -16,7 +18,8 @@ to five moves. The program speaks the reply through the PC's speakers, shows the
 the robot and runs the moves.
 
 What it can do:
-- **Chat and move**: all the robot's tricks, walking, faces.
+- **Chat and move**: a real back-and-forth conversation, with all the robot's tricks, walking and faces.
+- **Jokes, riddles, songs and stories**: funny, silly and always kid-friendly.
 - **Voice input**: press Enter and talk, or hands-free with "Sesame, ...". Whisper runs on your PC.
 - **Copy me**: the PC's webcam follows your arms, and Sesame copies them with its front legs.
 - **Invent moves**: "make up a move" creates a new move from safe poses, saves it on the
@@ -68,6 +71,32 @@ screen: edit it in `start.bat`, or run `py -m sesame_brain --robot 192.168.1.42`
 
 **No robot yet?** Run `py -m sesame_brain --dry-run`. The moves are printed instead.
 
+## Conversation, jokes, songs and stories
+
+Sesame is playful and a bit silly: it answers with a funny twist, loves puns and robot jokes,
+remembers what you told it earlier in the conversation (the last 10 exchanges), and often asks
+a question back so the conversation keeps going.
+
+- **Jokes**: *"tell me a joke"*. Sesame says the set-up, pauses with a thinking face, then the
+  punchline, a "ba-dum-tss" and sometimes a giggle. It picks from a book of clean classic jokes
+  (`sesame_brain/jokes.py`, add your own!) without repeating itself, or makes up new ones.
+  Knock-knock jokes go back and forth, one line at a time.
+- **Riddles**: *"ask me a riddle"*. Sesame keeps the answer secret and waits for your guess.
+  Say *"I give up"* to hear it.
+- **Songs**: *"sing a song about dinosaurs"*. Sesame makes up short rhyming lyrics and sings them
+  in its robot voice (each word on a note of a little tune: happy, lullaby, march, silly or
+  robot), with a jingle before and after, while dancing. It only sings songs it makes up or old
+  nursery rhymes.
+- **Stories**: *"tell me a story about a brave snail"*: a short, gentle story with a happy ending.
+
+Shortcuts: `/joke`, `/riddle`, `/song about cats`, `/story about space`.
+
+Kid-friendly by design: the instructions to the model rule out anything scary, rude, gross or
+grown-up and keep jokes kind. As a safety net, every reply, punchline and song line is checked
+against a list of words (`sesame_brain/safety.py`; add your own to `EXTRA_WORDS`), and a reply
+that fails is replaced by "Oops, my circuits got tangled! Want to hear a joke instead?". Use
+`--age 5` (or `SESAME_AGE` in `start.bat`) for simpler words, or `--age 10` for older kids.
+
 ## Talking to Sesame
 
 **Push-to-talk** (`--talk`, or `SESAME_TALK=1` in `start.bat`): press Enter on an empty line,
@@ -75,7 +104,8 @@ speak, then stop. Recording ends by itself when you pause. Typing still works.
 
 **Hands-free** (`--listen`, or `SESAME_LISTEN=1`): Sesame listens all the time. Start with its
 name: *"Sesame, do a push-up!"*. Saying just *"Sesame"* makes it answer "Yes?". Right after it
-answers, you can reply without its name for a few seconds.
+answers, you can reply without its name for a few seconds (15 seconds after a question or a
+riddle), so a real conversation works without repeating "Sesame" each time.
 
 **Saying "stop" always stops the robot** in hands-free mode, even during a move, copy-me, or
 without the name.
@@ -129,6 +159,8 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 
 | Command | What it does |
 |---|---|
+| `/joke`, `/riddle` | Ask for a joke or a riddle |
+| `/song [about ...]`, `/story [about ...]` | A song or a story, e.g. `/song about pizza` |
 | `/moves` | List all moves (built-in and learned) and emotions |
 | `/do forward 2` | Run a move directly (walking moves take a number of seconds) |
 | `/face love` | Show a face |
@@ -158,6 +190,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `--camera N` / `--no-camera` / `--no-mirror` | webcam 0 | Copy-me settings |
 | `--internet` / `--city TOWN` | off | Lookups (`SESAME_INTERNET`, `SESAME_CITY`) |
 | `--no-invent` | inventing on | Don't let Sesame make up moves |
+| `--age N` | `7` | About how old the children are (`SESAME_AGE`) |
 
 ## How it stays safe for kids
 
@@ -170,6 +203,8 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
   firmware clamps every joint to a safe range on top of that.
 - The system prompt (`sesame_brain/llm.py`) keeps Sesame friendly and child-appropriate, and
   tells it never to ask for personal details. Edit it to change Sesame's personality.
+- Every reply, punchline and song line also goes through a word filter (`sesame_brain/safety.py`);
+  a reply that fails is replaced and never kept in the conversation.
 - Internet text is given to the model as reference, not as instructions, and only search
   words leave the PC.
 - Replies are spoken by Windows' built-in offline voice. The text is passed to it as data,
@@ -185,7 +220,9 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `sesame_brain/voice.py` | Microphone, speech detection, Whisper, wake word |
 | `sesame_brain/copyme.py` | Webcam pose tracking and the arms-to-legs mapping |
 | `sesame_brain/internet.py` | Wikipedia and weather lookups |
-| `sesame_brain/speech.py` | Speaks through the PC's speakers |
+| `sesame_brain/speech.py` | Speaks, sings and plays jingles through the PC's speakers |
+| `sesame_brain/jokes.py` | The joke and riddle book |
+| `sesame_brain/safety.py` | The word filter on everything Sesame says |
 | `sesame_brain/__main__.py` | The program |
 | `tests/` | Run `py -m unittest -v` in this folder. No robot, Ollama, mic, webcam or internet needed |
 

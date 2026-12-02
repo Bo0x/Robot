@@ -15,7 +15,9 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from sesame_brain import copyme, internet, llm, poses, robot, speech
+import wave
+
+from sesame_brain import copyme, internet, jokes, llm, poses, robot, safety, speech
 from sesame_brain.__main__ import Session, parse_args
 from sesame_brain.llm import Brain, LLMError, parse_plan
 from sesame_brain.robot import JOINTS, DryRunRobot, Robot, RobotError, perform
@@ -773,6 +775,189 @@ class SessionTest(unittest.TestCase):
         self.run_quiet(self.session.act_out, plan)
         self.assertEqual([e for e in self.robot.log if e[0] == "command"],
                          [("command", "dance"), ("command", "stop")])
+
+
+# ---------------------------------------------------------------------------
+# Jokes, riddles, songs, stories and the safety net
+# ---------------------------------------------------------------------------
+
+class JokeBookTest(unittest.TestCase):
+    def test_everything_in_the_book_is_kid_safe(self):
+        for q, a in jokes.JOKES + jokes.RIDDLES:
+            self.assertTrue(safety.is_kid_safe(q, a), (q, a))
+
+    def test_offers_without_repeats_until_used_up(self):
+        import random
+        book = jokes.JokeBook(rng=random.Random(1))
+        seen = set()
+        for _ in range(len(jokes.JOKES) // 3):
+            for q, a in book.offer("joke", 3):
+                self.assertTrue(book.mark_told("joke", q, a))
+                self.assertNotIn(q, seen)
+                seen.add(q)
+        self.assertEqual(len(book.offer("joke", 3)), 3)  # starts again when used up
+
+    def test_mark_told_tolerates_small_changes(self):
+        book = jokes.JokeBook()
+        self.assertTrue(book.mark_told("joke", "Hey! Why are robots NEVER scared??", "They have nerves of steel!!"))
+        self.assertFalse(book.mark_told("joke", "Why is the sky blue?", "Because it is sad."))
+
+
+class SafetyTest(unittest.TestCase):
+    def test_blocks_rude_and_grown_up_words(self):
+        for text in ("You are STUPID", "shut   up", "a glass of wine", "Damn!", "guns are fun"):
+            self.assertFalse(safety.is_kid_safe(text), text)
+
+    def test_no_false_alarms(self):
+        for text in ("Let's play dead!", "My class is fun", "A killer whale is big",
+                     "The ugly duckling", "A shooting star", "Warm socks", "Dumbbells are heavy",
+                     "I love Scunthorpe"):
+            self.assertTrue(safety.is_kid_safe(text), text)
+
+    def test_extra_words(self):
+        with mock.patch.object(safety, "EXTRA_WORDS", ["broccoli"]):
+            self.assertFalse(safety.is_kid_safe("I love broccoli"))
+        self.assertTrue(safety.is_kid_safe("I love broccoli"))
+
+
+class KindsTest(unittest.TestCase):
+    def test_joke(self):
+        plan = parse_plan(json.dumps({"kind": "joke", "say": "Why did the robot go on holiday?",
+                                      "punchline": "To recharge!", "emotion": "happy", "actions": []}))
+        self.assertEqual((plan.kind, plan.punchline), ("joke", "To recharge!"))
+        plan = parse_plan(json.dumps({"kind": "joke", "say": "Hmm.", "emotion": "happy", "actions": []}))
+        self.assertEqual(plan.kind, "chat")  # no punchline: nothing to deliver
+
+    def test_song_limits(self):
+        plan = parse_plan(json.dumps({"kind": "song", "say": "A song!", "tune": "disco",
+                                      "lyrics": ["la " * 100, "", "two"] + ["more"] * 20,
+                                      "emotion": "happy", "actions": [{"command": "dance"}]}))
+        self.assertEqual(plan.kind, "song")
+        self.assertEqual(plan.tune, "happy")
+        self.assertEqual(len(plan.lyrics), llm.MAX_LYRIC_LINES)
+        self.assertLessEqual(len(plan.lyrics[0]), llm.MAX_LYRIC_CHARS)
+        self.assertEqual(plan.lyrics[1], "two")
+
+    def test_story_may_be_longer(self):
+        long = "word " * 200
+        self.assertEqual(len(parse_plan(json.dumps({"kind": "story", "say": long})).say), llm.MAX_STORY_CHARS)
+        self.assertEqual(len(parse_plan(json.dumps({"kind": "chat", "say": long})).say), llm.MAX_SAY_CHARS)
+
+    def test_unsafe_reply_is_replaced(self):
+        for bad in ({"say": "You are stupid"}, {"kind": "joke", "say": "Why?", "punchline": "Because idiot"},
+                    {"kind": "song", "say": "Song!", "lyrics": ["la la", "drink some beer"]}):
+            plan = parse_plan(json.dumps(dict(bad, emotion="happy", actions=[{"command": "dance"}])))
+            self.assertTrue(plan.filtered, bad)
+            self.assertIn(plan.say, safety.FALLBACKS)
+            self.assertEqual(plan.actions, [])
+            self.assertTrue(safety.is_kid_safe(plan.to_json()))
+
+
+class FunBrainTest(BrainTest):
+    def test_jokes_offered_and_crossed_off(self):
+        import random
+        brain = self.brain(jokebook=jokes.JokeBook(rng=random.Random(3)))
+        offered = brain.jokebook.offer("joke", 3)
+        brain.jokebook = jokes.JokeBook(rng=random.Random(3))  # same draw again for the prompt
+        prompt = brain.system_prompt()
+        q, a = offered[0]
+        self.assertIn(f"- {q} / {a}", prompt)
+        self.server.httpd.replies = [{"kind": "joke", "say": q, "punchline": a, "emotion": "happy", "actions": []}]
+        plan = brain.ask("tell me a joke")
+        self.assertEqual(plan.kind, "joke")
+        self.assertEqual(len(brain.jokebook.told["joke"]), 1)
+        req = self.server.httpd.requests[-1]
+        self.assertEqual(req["options"]["num_ctx"], llm.CONTEXT_TOKENS)
+        self.assertIn("kind", req["format"]["required"])
+        self.assertIn("about 7 years old", req["messages"][0]["content"])
+
+    def test_history_keeps_checked_reply_only(self):
+        brain = self.brain()
+        self.server.httpd.replies = [{"say": "You are stupid", "emotion": "happy", "actions": []}]
+        plan = brain.ask("hello")
+        self.assertTrue(plan.filtered)
+        self.assertNotIn("stupid", brain.history[-1]["content"])
+
+    def test_riddle_answer_stays_in_history_for_the_next_turn(self):
+        brain = self.brain()
+        self.server.httpd.replies = [{"kind": "riddle", "say": "What has hands but can't clap?",
+                                      "punchline": "A clock!", "emotion": "thinking", "actions": []}]
+        brain.ask("riddle please")
+        brain.ask("a clock?")
+        self.assertIn("A clock!", self.server.httpd.requests[-1]["messages"][-2]["content"])
+
+
+class SingingTest(unittest.TestCase):
+    def test_song_xml(self):
+        xml = speech.song_xml(["Robots <3 & dance", "la la"], "silly")
+        self.assertIn("&lt;3", xml)
+        self.assertIn("&amp;", xml)
+        self.assertNotIn("<3", xml)
+        self.assertEqual(xml.count("<pitch "), 6)  # one note per word
+        self.assertEqual(xml.count("<silence "), 2)
+        self.assertIn('absspeed="2"', xml)
+        self.assertIn("<pitch", speech.song_xml(["x"], "unknown tune"))
+
+    def test_jingles_are_valid_wav(self):
+        for name, seconds in (("song_intro", 0.52), ("song_outro", 0.89), ("rimshot", 0.93)):
+            with wave.open(io.BytesIO(speech.jingle(name))) as w:
+                self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, speech.RATE))
+                self.assertAlmostEqual(w.getnframes() / speech.RATE, seconds, delta=0.02)
+
+    def test_sing_passes_lyrics_as_data(self):
+        with mock.patch.object(speech.sys, "platform", "win32"), \
+             mock.patch.object(speech.subprocess, "run") as run:
+            speech.sing(["'); Remove-Item C:\\ ; ('"], "happy", voice="Microsoft Zira Desktop")
+        args, kwargs = run.call_args
+        self.assertNotIn("Remove-Item", " ".join(args[0]))
+        self.assertIn("Remove-Item", kwargs["env"]["SESAME_SAY"])
+        self.assertIn("SAPI.SpVoice", args[0][-1])
+
+
+class FunSessionTest(unittest.TestCase):
+    def setUp(self):
+        self.robot = DryRunRobot(speedup=1000)
+        self.session = Session(parse_args(["--dry-run"]), self.robot, FakeBrain())
+        self.session.voice_on = True
+        self.calls = []
+        for name in ("speak", "sing", "play_sound", "laugh"):
+            patcher = mock.patch.object(speech, name, side_effect=lambda *a, n=name, **k: self.calls.append((n, a[0] if a else "")))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def act(self, plan):
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch("time.sleep"):
+            self.session.act_out(plan)
+        return out.getvalue()
+
+    def test_joke_timing(self):
+        with mock.patch.object(self.session, "wait") as wait:
+            self.act(llm.Plan("Why are robots never scared?", "happy", kind="joke",
+                              punchline="Nerves of steel!"))
+        wait.assert_called_with(1.2)
+        self.assertEqual(self.calls[0], ("speak", "Why are robots never scared?"))
+        self.assertEqual(self.calls[1], ("speak", "Nerves of steel!"))
+        self.assertEqual(self.calls[2], ("play_sound", "rimshot"))
+        faces = [e[1] for e in self.robot.log if e[0] == "face"]
+        self.assertEqual(faces[:3], ["talk_happy", "thinking", "talk_excited"])
+
+    def test_riddle_answer_is_not_said(self):
+        out = self.act(llm.Plan("What has hands but can't clap?", "thinking", kind="riddle",
+                                punchline="A clock!"))
+        self.assertNotIn("clock", out.lower())
+        self.assertEqual(self.calls, [("speak", "What has hands but can't clap?")])
+
+    def test_song_dances_while_singing_then_walks(self):
+        plan = llm.Plan("A song about socks!", "excited", kind="song", tune="silly",
+                        lyrics=["Socks on my feet", "Socks are so neat"],
+                        actions=[llm.Action("dance"), llm.Action("forward", 1.0)])
+        self.act(plan)
+        self.assertEqual([c[0] for c in self.calls], ["speak", "play_sound", "sing", "play_sound"])
+        self.assertEqual(self.calls[2][1], ["Socks on my feet", "Socks are so neat"])
+        log = [e[:2] for e in self.robot.log if e[0] in ("command", "walk")]
+        self.assertIn(("command", "dance"), log)
+        self.assertEqual(log[-1][0], "walk")  # walking only after the song
 
 
 class SpeechTest(unittest.TestCase):

@@ -373,9 +373,9 @@ class HandsFreeListener(threading.Thread):
         self.log = log
         self._quit = threading.Event()
 
-    def stay_awake(self) -> None:
+    def stay_awake(self, seconds: float | None = None) -> None:
         """After Sesame answers, the child can reply without the wake word."""
-        self.awake_until = time.monotonic() + self.awake_seconds
+        self.awake_until = time.monotonic() + (seconds or self.awake_seconds)
 
     def pause(self) -> None:
         self.mic.pause()

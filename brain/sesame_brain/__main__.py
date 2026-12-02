@@ -11,7 +11,9 @@ Run from the brain/ folder:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import random
 import os
 import queue
 import sys
@@ -21,10 +23,17 @@ import time
 from . import speech
 from .internet import Internet
 from .llm import DEFAULT_MODEL, DEFAULT_OLLAMA_URL, Brain, LLMError, Plan
-from .robot import (COMMANDS, EMOTIONS, MOVE_NAME_RE, DryRunRobot, Robot,
-                    RobotError, perform)
+from .robot import (COMMANDS, EMOTIONS, MOVE_NAME_RE, WALK_COMMANDS, DryRunRobot,
+                    Robot, RobotError, perform)
+
+JOKE_PAUSE_S = 1.2        # suspense before the punchline
+AWAKE_AFTER_QUESTION_S = 15.0  # hands-free: time to answer a question or guess a riddle
+MAX_SONG_DANCES = 6
 
 HELP = """Type a sentence and Sesame will answer and move. Commands:
+  /joke, /riddle      ask for a joke or a riddle
+  /song [about]       a song, e.g. /song about dinosaurs
+  /story [about]      a short story
   /moves              list the robot's moves (built-in and learned)
   /do <move> [sec]    run a move directly, e.g. /do forward 2
   /face <emotion>     show a face, e.g. /face love
@@ -86,6 +95,8 @@ def parse_args(argv=None):
                    help="town for weather questions, e.g. Lyon")
 
     p.add_argument("--no-invent", action="store_true", help="don't let Sesame make up new moves")
+    p.add_argument("--age", type=int, default=int(os.environ.get("SESAME_AGE", "7")),
+                   help="about how old the children are, to pick the right words (default: 7)")
     return p.parse_args(argv)
 
 
@@ -138,19 +149,25 @@ class Session:
             return
         self.brain.set_custom_moves(info.get("custom", []), info.get("descriptions", {}))
 
+    @contextlib.contextmanager
+    def audio(self):
+        """While the PC plays sound, the microphone doesn't listen (no answering itself)."""
+        if self.listener:
+            self.listener.pause()
+        try:
+            yield
+        finally:
+            if self.listener:
+                self.listener.resume()
+
     def say(self, text: str, emotion: str = "happy") -> None:
         print(f"Sesame: {text}")
         if not text:
             return
         self.safe(self.robot.face, "talk_" + emotion)
         if self.voice_on:
-            if self.listener:
-                self.listener.pause()  # don't hear ourselves
-            try:
+            with self.audio():
                 speech.speak(text, self.args.voice)
-            finally:
-                if self.listener:
-                    self.listener.resume()
         else:
             time.sleep(min(3.0, 0.3 + 0.25 * len(text.split())))
 
@@ -166,9 +183,24 @@ class Session:
     # -- doing things ----------------------------------------------------
 
     def act_out(self, plan: Plan) -> None:
-        self.say(plan.say, plan.emotion)
-        self.safe(self.robot.face, plan.emotion)
-        for action in plan.actions:
+        if plan.kind == "song":
+            self.sing(plan)
+        else:
+            if plan.kind == "joke":
+                self.tell_joke(plan)
+            elif plan.kind == "riddle":
+                self.say(plan.say, plan.emotion)
+                print("   (riddle: what's your guess?)")
+            else:
+                self.say(plan.say, plan.emotion)
+            self.safe(self.robot.face, "thinking" if plan.kind == "riddle" else plan.emotion)
+            self.run_actions(plan.actions)
+        if self.listener:
+            waiting = plan.kind == "riddle" or plan.say.rstrip().endswith("?")
+            self.listener.stay_awake(AWAKE_AFTER_QUESTION_S if waiting else None)
+
+    def run_actions(self, actions) -> None:
+        for action in actions:
             if self.stop_event.is_set():
                 break
             label = action.command + (f" {action.seconds:g}s" if action.seconds else "")
@@ -183,8 +215,59 @@ class Session:
             except RobotError as e:
                 print(f"   ! {e}")
                 break
-        if self.listener:
-            self.listener.stay_awake()
+
+    def tell_joke(self, plan: Plan) -> None:
+        self.say(plan.say, "happy")
+        self.safe(self.robot.face, "thinking")  # ...wait for it...
+        self.wait(JOKE_PAUSE_S)
+        self.say(plan.punchline, "excited")
+        if self.voice_on:
+            with self.audio():
+                speech.play_sound("rimshot")
+                if random.random() < 0.5:
+                    speech.laugh(self.args.voice)
+
+    def sing(self, plan: Plan) -> None:
+        """Dance (looping the plan's moves) while singing, then do the rest."""
+        self.say(plan.say, plan.emotion)
+        dances = [a for a in plan.actions
+                  if a.command not in WALK_COMMANDS and a.command not in ("invent_move", "copy_me")]
+        later = [a for a in plan.actions if a not in dances]
+        song_done = threading.Event()
+
+        def dance():
+            for _ in range(MAX_SONG_DANCES):
+                for action in dances:
+                    if song_done.is_set() or self.stop_event.is_set():
+                        return
+                    try:
+                        perform(self.robot, action.command, sleep=self.wait)
+                    except RobotError as e:
+                        print(f"   ! {e}")
+                        return
+
+        for line in plan.lyrics:
+            print(f"   ~ {line} ~")
+        dancer = threading.Thread(target=dance, daemon=True)
+        if dances:
+            print("   -> dancing: " + ", ".join(a.command for a in dances))
+            dancer.start()
+        else:
+            self.safe(self.robot.face, "talk_happy")
+        try:
+            if self.voice_on:
+                with self.audio():
+                    speech.play_sound("song_intro")
+                    speech.sing(plan.lyrics, plan.tune, self.args.voice)
+                    speech.play_sound("song_outro")
+            else:
+                self.wait(0.5 * len(plan.lyrics))
+        finally:
+            song_done.set()
+        if dances:
+            dancer.join(timeout=20)
+        self.safe(self.robot.face, plan.emotion)
+        self.run_actions(later)
 
     def invent(self, name: str, idea: str) -> None:
         print("   (designing a new move...)")
@@ -352,6 +435,16 @@ class Session:
             self.safe(self.robot.face, rest[0])
         elif cmd == "face":
             print("Unknown emotion. Type /moves to see them.")
+        elif cmd in ("joke", "riddle", "song", "story"):
+            topic = " ".join(rest)
+            ask = {"joke": "Tell me a joke!", "riddle": "Ask me a riddle!",
+                   "song": "Sing me a song" + (f" {topic}" if topic else "") + "!",
+                   "story": "Tell me a story" + (f" {topic}" if topic else "") + "!"}[cmd]
+            print(f"You: {ask}")
+            try:
+                self.handle_text(ask, "typed")
+            except LLMError as e:
+                print(f"! {e}")
         elif cmd == "copyme":
             seconds = 60.0
             if rest:
@@ -408,7 +501,7 @@ def main(argv=None) -> int:
     camera = not args.no_camera and camera_available()
     brain = Brain(model=args.model, ollama_url=args.ollama,
                   internet=Internet(args.city) if args.internet else None,
-                  camera=camera, can_invent=not args.no_invent)
+                  camera=camera, can_invent=not args.no_invent, age=args.age)
     session = Session(args, robot, brain)
     session.refresh_moves()
 
