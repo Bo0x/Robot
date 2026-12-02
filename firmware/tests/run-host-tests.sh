@@ -23,8 +23,10 @@ for std in gnu++11 gnu++17 gnu++2b; do
   g++ -std="$std" -fsyntax-only -Wall -Wextra -Wno-unused-parameter -Werror \
       -Itests/host-stubs -I. -include Arduino.h -x c++ sesame-firmware-main.ino
 done
-echo "== Type-check sketch with a speaker (gnu++17)"
-g++ -std=gnu++17 -fsyntax-only -Wall -Wextra -Wno-unused-parameter -Werror \
-    -DSPEAKER_BCLK_PIN=7 -DSPEAKER_LRC_PIN=9 -DSPEAKER_DIN_PIN=11 -DSPEAKER_SD_PIN=12 \
-    -Itests/host-stubs -I. -include Arduino.h -x c++ sesame-firmware-main.ino
+for std in gnu++11 gnu++2b; do
+  echo "== Type-check sketch with a speaker ($std)"
+  g++ -std="$std" -fsyntax-only -Wall -Wextra -Wno-unused-parameter -Werror \
+      -DSPEAKER_BCLK_PIN=7 -DSPEAKER_LRC_PIN=9 -DSPEAKER_DIN_PIN=11 -DSPEAKER_SD_PIN=12 \
+      -Itests/host-stubs -I. -include Arduino.h -x c++ sesame-firmware-main.ino
+done
 echo "All firmware checks passed."

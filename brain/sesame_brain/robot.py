@@ -7,6 +7,7 @@ import json
 import re
 import socket
 import time
+import uuid
 import wave
 import urllib.error
 import urllib.parse
@@ -66,16 +67,20 @@ class Robot:
         self.has_walk_api = True  # False on firmware older than 2.0
         self.poll_interval = 0.3
 
-    def _request(self, path: str, body: dict | None = None) -> dict:
+    def _request(self, path: str, body: dict | None = None, *, raw: bytes | None = None,
+                 content_type: str = "", timeout: float | None = None) -> dict:
         data = None
         headers = {}
         if body is not None:
             data = json.dumps(body, separators=(",", ":")).encode()
             headers["Content-Type"] = "application/json"
+        elif raw is not None:
+            data = raw
+            headers["Content-Type"] = content_type
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers,
-                                     method="POST" if body is not None else "GET")
+                                     method="POST" if data is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 text = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             detail = ""
@@ -206,10 +211,38 @@ class Robot:
             pass
 
     def tone(self, notes) -> None:
-        self._request("/api/audio/tone", {"notes": [[int(f), int(ms)] for f, ms in notes]})
+        """notes: (Hz, ms) or (Hz, ms, slide to Hz) tuples."""
+        self._request("/api/audio/tone", {"notes": [[int(x) for x in n] for n in notes]})
 
     def set_volume(self, volume: int) -> None:
         self._request(f"/setSettings?volume={max(0, min(100, int(volume)))}")
+
+    # -- Sounds kept on the robot (firmware 2.2): they play without the PC --
+
+    def sounds(self) -> dict:
+        """{"speaker", "effects": [...], "clips": [{"name", "bytes"}], "storage": {"used", "total"}}.
+        Raises RobotError (404) on firmware before 2.2."""
+        return self._request("/api/sounds")
+
+    def play_sound(self, name: str) -> None:
+        """A saved clip, or else a robot noise ("happy", "giggle"...)."""
+        self._request("/api/sound", {"name": name})
+
+    def upload_clip(self, name: str, data: bytes) -> dict:
+        """Save a WAV file on the robot as /sounds/<name>.wav."""
+        if not MOVE_NAME_RE.match(name):
+            raise RobotError("clip names are 1-24 of a-z 0-9 - _")
+        boundary = "sesame" + uuid.uuid4().hex
+        body = (f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{name}.wav"\r\n'
+                "Content-Type: audio/wav\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        # Writing to the robot's flash is slow: allow about 10 s per 100 KB.
+        return self._request(f"/api/sounds/upload?name={name}", raw=body,
+                             content_type=f"multipart/form-data; boundary={boundary}",
+                             timeout=15 + len(data) / 10_000)
+
+    def delete_clip(self, name: str) -> None:
+        self._request("/api/sounds/delete", {"name": name})
 
 
 def wav_seconds(data: bytes) -> float:
@@ -295,6 +328,31 @@ class DryRunRobot:
 
     def set_volume(self, volume: int) -> None:
         self.log.append(("volume", volume))
+
+    clips: dict[str, int] = {}
+    storage_total = 1_400_000
+
+    def sounds(self) -> dict:
+        used = 40_000 + sum(self.clips.values())
+        return {"speaker": self.speaker, "effects": ["hello", "happy", "giggle"],
+                "clips": [{"name": n, "bytes": b} for n, b in self.clips.items()],
+                "storage": {"used": used, "total": self.storage_total}}
+
+    def play_sound(self, name: str) -> None:
+        self.log.append(("play_sound", name))
+
+    def upload_clip(self, name: str, data: bytes) -> dict:
+        self.clips = dict(self.clips)
+        self.clips[name] = len(data)
+        self.log.append(("upload_clip", name, len(data)))
+        return {"status": "ok", "name": name, "bytes": len(data), "seconds": round(wav_seconds(data), 1)}
+
+    def delete_clip(self, name: str) -> None:
+        if name not in self.clips:
+            raise RobotError("robot answered 404 for /api/sounds/delete: no clip with that name", 404)
+        self.clips = dict(self.clips)
+        del self.clips[name]
+        self.log.append(("delete_clip", name))
 
     def wait_until_idle(self, command: str, timeout: float = POSE_TIMEOUT_SECONDS) -> None:
         time.sleep(1.0 / self.speedup)

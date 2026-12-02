@@ -20,7 +20,8 @@ otherwise the PC's speakers), shows the faces on the robot and runs the moves.
 What it can do:
 - **Chat and move**: a real back-and-forth conversation, with all the robot's tricks, walking and faces.
 - **Jokes, riddles, songs and stories**: funny, silly and always kid-friendly.
-- **Talks from the robot itself**: with a small speaker added to the robot (about 10 €, see below).
+- **Talks from the robot itself**: with a small speaker added to the robot (about 10 €, see below),
+  and keeps a few phrases, jokes and noises on the robot for when the PC is off.
 - **Voice input**: press Enter and talk, or hands-free with "Sesame, ...". Whisper runs on your PC.
 - **Copy me**: the PC's webcam follows your arms, and Sesame copies them with its front legs.
 - **Invent moves**: "make up a move" creates a new move from safe poses, saves it on the
@@ -114,6 +115,27 @@ can sing and dance at the same time. Saying or typing "stop" also stops it talki
   so if it has none). Also `SESAME_SPEAKER` in `start.bat`.
 - If sending sound to the robot fails, that sentence comes out of the PC instead.
 
+### When the PC is off
+
+Talking needs the PC, but the robot keeps a few sounds of its own (firmware 2.2): robot noises
+with each trick started from its web page, and **voice clips saved on the robot**. Record a
+starter set once, with the robot on and this PC on the same Wi-Fi:
+
+```
+py -m sesame_brain --install-clips
+```
+
+It records about 20 short phrases with the Windows voice and copies them to the robot (a
+minute or two): a hello at start-up, a phrase for each trick ("Hi there!" when it waves,
+"Let's dance!"...), a giggle, three jokes, "good night", and "please charge my battery" when the
+battery gets low. Then, with the PC off, the robot says them from its web page (**Sounds**
+buttons, and with the tricks). While chatting:
+
+- `/clips` lists what is on the robot and how much room is left (about a minute of voice).
+- `/clip wave Hello Emma!` records your own phrase. Name it after a trick to hear it during
+  that trick, or anything else (`/clip bedtime Time for bed, sleepyhead!`) for a button.
+- `/clip delete bedtime` removes one; `/sound giggle` plays a noise or clip on the robot.
+
 ## Talking to Sesame
 
 **Push-to-talk** (`--talk`, or `SESAME_TALK=1` in `start.bat`): press Enter on an empty line,
@@ -186,6 +208,9 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `/forget <move>` | Delete a learned move |
 | `/internet on` / `off` | Allow or block lookups |
 | `/volume <0-100>` | The robot speaker's volume |
+| `/sound <name>` | Play a robot noise or saved clip on the robot |
+| `/clips` / `/clips install` | What the robot can say without the PC / record the starter set onto it |
+| `/clip <name> <words>` / `/clip delete <name>` | Record your own phrase onto the robot / delete one |
 | `/stop` | Stop moving and talking (Ctrl+C also stops the robot) |
 | `/status` | Show what the robot is doing |
 | `/reset` | Forget the conversation |
@@ -200,6 +225,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `--model NAME` | `gemma3:4b` | Any Ollama model. Bigger is smarter but slower |
 | `--no-voice` | voice on | Don't speak replies |
 | `--speaker auto\|robot\|pc` | `auto` | Where the voice comes from (`SESAME_SPEAKER`) |
+| `--install-clips` | | Save the starter voice clips on the robot, then exit |
 | `--list-voices` / `--voice NAME` | Windows default voice | e.g. `--voice "Microsoft Zira Desktop"` |
 | `--talk` / `--listen` | off | Push-to-talk / hands-free (`SESAME_TALK`, `SESAME_LISTEN`) |
 | `--wake-word WORD` | `sesame` | Name for hands-free mode |
@@ -240,6 +266,7 @@ child-friendly, but a grown-up nearby is a good idea when it's on.
 | `sesame_brain/copyme.py` | Webcam pose tracking and the arms-to-legs mapping |
 | `sesame_brain/internet.py` | Wikipedia and weather lookups |
 | `sesame_brain/speech.py` | Speaks, sings and plays jingles, on the PC or the robot's speaker |
+| `sesame_brain/clips.py` | Voice clips saved on the robot, for when the PC is off |
 | `sesame_brain/jokes.py` | The joke and riddle book |
 | `sesame_brain/safety.py` | The word filter on everything Sesame says |
 | `sesame_brain/__main__.py` | The program |

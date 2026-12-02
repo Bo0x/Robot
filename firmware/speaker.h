@@ -1,17 +1,37 @@
-#pragma once
 // Optional speaker: a MAX98357A I2S amplifier board and a small speaker
 // (wiring in firmware/README.md, "Speaker"). Set the pins in board-config.h.
 //
-// How sound gets here: Sesame Brain (or anything else) opens a TCP connection
-// to port AUDIO_PORT (8081) and sends a 16-bit PCM WAV file. It is played
-// while it arrives (Wi-Fi is much faster than the sound, so nothing is
-// stored), in its own task, so the robot keeps moving and the web page keeps
-// working while it talks. A new sound interrupts the current one.
-// Beeps (POST /api/audio/tone) are generated here.
+// Three kinds of sound:
+//  - From the PC: Sesame Brain (or anything else) opens a TCP connection to
+//    port AUDIO_PORT (8081) and sends a 16-bit PCM WAV file. It is played
+//    while it arrives (Wi-Fi is much faster than the sound, so nothing is
+//    stored).
+//  - Saved clips: WAV files in /sounds on the robot (uploaded once, e.g. by
+//    Sesame Brain's /clips), played with no PC.
+//  - Robot noises: beeps and chirps made here (sound-effects.h), no PC.
+// Everything plays in its own task, so the robot keeps moving and the web
+// page keeps working while it talks. A new sound interrupts the current one.
 //
 // Without a speaker (pins -1), the functions below do nothing.
 
 #include "audio.h"
+#include "sound-effects.h"
+#include <LittleFS.h>
+
+// Where saved clips live (also used without a speaker: clips can be uploaded
+// and kept even before the speaker is fitted).
+inline String clipPath(const char* name) { return String("/sounds/") + name + ".wav"; }
+
+// Reads a saved clip (for readWavHeader and playback).
+struct FileSource {
+  File* file;
+  bool read(uint8_t* buf, size_t n) { return file->read(buf, n) == n; }
+  bool skip(size_t n) { return file->seek(file->position() + n); }
+  int readSome(uint8_t* buf, size_t max) {
+    size_t n = file->read(buf, max);
+    return n > 0 ? (int)n : -1;
+  }
+};
 
 #if SPEAKER_BCLK_PIN >= 0
 #include <driver/i2s.h>
@@ -20,8 +40,13 @@ static const i2s_port_t SPEAKER_I2S = I2S_NUM_0;
 static const size_t AUDIO_FRAMES = 256;
 static const uint32_t TONE_RATE = 16000;
 
+struct ClipRequest {
+  char name[CLIP_NAME_MAX + 1];
+};
+
 static WiFiServer audioServer(AUDIO_PORT);
 static QueueHandle_t toneQueue = nullptr;
+static QueueHandle_t clipQueue = nullptr;  // holds at most one clip to play
 static volatile bool speakerReady = false;
 static volatile bool speakerPlaying = false;
 static volatile bool speakerStopRequest = false;
@@ -56,12 +81,16 @@ static void speakerFinish() {
 
 // Something newer to play, or a stop: end the current sound.
 static bool speakerInterrupted() {
-  return speakerStopRequest || audioServer.hasClient() || uxQueueMessagesWaiting(toneQueue) > 0;
+  return speakerStopRequest || audioServer.hasClient() || uxQueueMessagesWaiting(toneQueue) > 0 ||
+         uxQueueMessagesWaiting(clipQueue) > 0;
 }
 
-// Reads exactly n bytes from the network (for the WAV header), with a timeout.
-struct ClientReader {
+// Sound from the network. read() takes exactly n bytes (for the WAV header,
+// with a timeout); readSome() takes what has arrived: >0 bytes, 0 = nothing
+// yet, -1 = the sender is gone.
+struct ClientSource {
   WiFiClient* client;
+  unsigned long lastData;
   bool read(uint8_t* buf, size_t n) {
     unsigned long start = millis();
     size_t got = 0;
@@ -85,38 +114,37 @@ struct ClientReader {
     }
     return true;
   }
+  int readSome(uint8_t* buf, size_t max) {
+    int avail = client->available();
+    if (avail <= 0) {
+      if (!client->connected() || millis() - lastData > 2000) return -1;
+      return 0;
+    }
+    int n = client->read(buf, (size_t)avail < max ? (size_t)avail : max);
+    if (n <= 0) return 0;
+    lastData = millis();
+    return n;
+  }
 };
 
-static void speakerPlayStream(WiFiClient& client) {
-  client.setNoDelay(true);
-  ClientReader reader = {&client};
-  WavFormat fmt;
-  std::string err;
-  if (!readWavHeader(reader, fmt, err)) {
-    Serial.printf("Speaker: %s\n", err.c_str());
-    client.stop();
-    return;
-  }
+// Plays PCM from a source whose WAV header has been read.
+template <class Source>
+static void speakerPlayPcm(Source& src, const WavFormat& fmt) {
   speakerSetRate(fmt.sampleRate);
   PcmConverter conv;
   conv.begin(fmt.channels, speakerVolume);
   uint32_t remaining = (fmt.dataBytes == 0 || fmt.dataBytes == 0xFFFFFFFFu) ? 0xFFFFFFFFu : fmt.dataBytes;
   uint8_t in[512];
-  unsigned long lastData = millis();
   speakerPlaying = true;
   speakerAmp(true);
   while (remaining > 0 && !speakerInterrupted()) {
-    int avail = client.available();
-    if (avail <= 0) {
-      if (!client.connected() || millis() - lastData > 2000) break;
+    size_t want = remaining < sizeof(in) ? remaining : sizeof(in);
+    int n = src.readSome(in, want);
+    if (n < 0) break;
+    if (n == 0) {
       vTaskDelay(1);
       continue;
     }
-    size_t want = (size_t)avail < sizeof(in) ? (size_t)avail : sizeof(in);
-    if (want > remaining) want = remaining;
-    int n = client.read(in, want);
-    if (n <= 0) continue;
-    lastData = millis();
     remaining -= (uint32_t)n;
     conv.setVolume(speakerVolume);
     size_t offset = 0;
@@ -127,8 +155,31 @@ static void speakerPlayStream(WiFiClient& client) {
       if (frames) speakerWrite(speakerOut, frames);
     }
   }
-  client.stop();
   speakerFinish();
+}
+
+static void speakerPlayStream(WiFiClient& client) {
+  client.setNoDelay(true);
+  ClientSource src = {&client, millis()};
+  WavFormat fmt;
+  std::string err;
+  if (readWavHeader(src, fmt, err)) speakerPlayPcm(src, fmt);
+  else Serial.printf("Speaker: %s\n", err.c_str());
+  client.stop();
+}
+
+static void speakerPlayClipFile(const char* name) {
+  File f = LittleFS.open(clipPath(name), "r");
+  if (!f) {
+    Serial.printf("Speaker: no clip %s\n", name);
+    return;
+  }
+  FileSource src = {&f};
+  WavFormat fmt;
+  std::string err;
+  if (readWavHeader(src, fmt, err)) speakerPlayPcm(src, fmt);
+  else Serial.printf("Speaker: clip %s: %s\n", name, err.c_str());
+  f.close();
 }
 
 static void speakerPlayTones() {
@@ -136,12 +187,13 @@ static void speakerPlayTones() {
   speakerPlaying = true;
   speakerAmp(true);
   ToneNote note;
-  while (!speakerStopRequest && !audioServer.hasClient() && xQueueReceive(toneQueue, &note, 0) == pdTRUE) {
+  while (!speakerStopRequest && !audioServer.hasClient() && uxQueueMessagesWaiting(clipQueue) == 0 &&
+         xQueueReceive(toneQueue, &note, 0) == pdTRUE) {
     uint32_t total = (uint32_t)note.ms * TONE_RATE / 1000;
     for (uint32_t pos = 0; pos < total; pos += AUDIO_FRAMES) {
-      if (speakerStopRequest || audioServer.hasClient()) break;
+      if (speakerStopRequest || audioServer.hasClient() || uxQueueMessagesWaiting(clipQueue) > 0) break;
       size_t count = total - pos < AUDIO_FRAMES ? total - pos : AUDIO_FRAMES;
-      fillTone(note.freq, TONE_RATE, pos, total, count, speakerOut, speakerVolume);
+      fillTone(note.freq, note.to, TONE_RATE, pos, total, count, speakerOut, speakerVolume);
       speakerWrite(speakerOut, count);
     }
   }
@@ -152,27 +204,29 @@ static void speakerTask(void*) {
   unsigned long idleSince = millis();
   bool ampOn = true;
   for (;;) {
-    if (audioServer.hasClient()) {
+    ClipRequest clip;
+    if (audioServer.hasClient()) {  // the PC comes first
       WiFiClient client = audioServer.available();
       speakerStopRequest = false;
-      xQueueReset(toneQueue);  // old beeps don't play after this sound
+      xQueueReset(toneQueue);  // old beeps and clips don't play after this sound
+      xQueueReset(clipQueue);
       if (client) speakerPlayStream(client);
-      idleSince = millis();
-      ampOn = true;
-      continue;
-    }
-    if (uxQueueMessagesWaiting(toneQueue) > 0) {
+    } else if (xQueueReceive(clipQueue, &clip, 0) == pdTRUE) {
+      speakerStopRequest = false;
+      speakerPlayClipFile(clip.name);
+    } else if (uxQueueMessagesWaiting(toneQueue) > 0) {
       speakerStopRequest = false;
       speakerPlayTones();
-      idleSince = millis();
-      ampOn = true;
+    } else {
+      if (ampOn && millis() - idleSince > 2000) {  // quiet: switch the amplifier off (no hiss)
+        speakerAmp(false);
+        ampOn = false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
-    if (ampOn && millis() - idleSince > 2000) {  // quiet: switch the amplifier off (no hiss)
-      speakerAmp(false);
-      ampOn = false;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
+    idleSince = millis();
+    ampOn = true;
   }
 }
 
@@ -203,10 +257,11 @@ inline bool speakerBegin() {
   if (i2s_set_pin(SPEAKER_I2S, &pins) != ESP_OK) return false;
   speakerRate = TONE_RATE;
   toneQueue = xQueueCreate(MAX_TONE_NOTES, sizeof(ToneNote));
-  if (!toneQueue) return false;
+  clipQueue = xQueueCreate(1, sizeof(ClipRequest));
+  if (!toneQueue || !clipQueue) return false;
   audioServer.begin();
   audioServer.setNoDelay(true);
-  if (xTaskCreate(speakerTask, "speaker", 4096, nullptr, 2, nullptr) != pdPASS) return false;
+  if (xTaskCreate(speakerTask, "speaker", 6144, nullptr, 2, nullptr) != pdPASS) return false;
   speakerReady = true;
   return true;
 }
@@ -218,14 +273,27 @@ inline void speakerSetVolume(int v) { speakerVolume = v < 0 ? 0 : (v > 100 ? 100
 inline void speakerStop() {
   if (!speakerReady) return;
   xQueueReset(toneQueue);
+  xQueueReset(clipQueue);
   speakerStopRequest = true;
 }
 
-// Queues beeps; replaces any beeps still waiting.
+// Queues beeps; replaces any beeps or clip still waiting.
 inline bool speakerTones(const ToneNote* notes, size_t count) {
   if (!speakerReady) return false;
+  xQueueReset(clipQueue);
   xQueueReset(toneQueue);
   for (size_t i = 0; i < count && i < MAX_TONE_NOTES; i++) xQueueSend(toneQueue, &notes[i], 0);
+  return true;
+}
+
+// Plays a saved clip (the name must be valid; a missing file is skipped).
+inline bool speakerPlayClip(const char* name) {
+  if (!speakerReady || !validClipName(name)) return false;
+  ClipRequest r;
+  memset(&r, 0, sizeof(r));
+  strncpy(r.name, name, CLIP_NAME_MAX);
+  xQueueReset(toneQueue);
+  xQueueOverwrite(clipQueue, &r);
   return true;
 }
 
@@ -237,5 +305,12 @@ inline bool speakerIsPlaying() { return false; }
 inline void speakerSetVolume(int) {}
 inline void speakerStop() {}
 inline bool speakerTones(const ToneNote*, size_t) { return false; }
+inline bool speakerPlayClip(const char*) { return false; }
 
 #endif
+
+// Plays a robot noise by name. Returns false if there is no such noise or no speaker.
+inline bool speakerEffect(const char* name) {
+  const SoundEffect* fx = findSoundEffect(name);
+  return fx && speakerTones(fx->notes, fx->count);
+}

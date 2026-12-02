@@ -11,6 +11,7 @@ This document provides technical information on the firmware architecture, contr
 > - **Settings and servo calibration are saved** on the robot; Wi-Fi can be remembered if you choose to.
 > - **Board selection** in one place ([board-config.h](board-config.h)), optional **battery monitoring**, **firmware updates over Wi-Fi**.
 > - **2.1:** optional **speaker** ([Speaker](#speaker-optional)): the robot talks, sings and beeps by itself.
+> - **2.2:** **sounds without the PC**: robot noises with moves, and voice clips saved on the robot ([Sounds without the PC](#sounds-without-the-pc)).
 > - **Safer:** a unique Wi-Fi password per robot, every input range-checked, the robot keeps working if the screen fails.
 >
 > The walking gait and all tricks are the same as before: the host tests check the new gait against the original walking code, write for write.
@@ -142,7 +143,8 @@ The firmware is split into several key files to keep the logic organized and ass
 - **[board-config.h](board-config.h)**: Board selection (pins) and optional battery monitoring.
 - **[motion.h](motion.h)**: The motion system: the non-blocking servo engine, the step sequencer, the steerable walking gait, direct joint control with safety limits, and the custom move format. Plain C++ with no Arduino dependencies.
 - **[movement-sequences.h](movement-sequences.h)**: All built-in tricks, written as data (lists of steps).
-- **[speaker.h](speaker.h)** / **[audio.h](audio.h)**: The optional speaker: plays sound streamed over Wi-Fi in its own task, and beeps.
+- **[speaker.h](speaker.h)** / **[audio.h](audio.h)**: The optional speaker: plays sound streamed over Wi-Fi and saved clips in its own task, and beeps.
+- **[sound-effects.h](sound-effects.h)**: The robot noises (chirps and beeps) and which one goes with each move.
 - **[legacy-moves.h](legacy-moves.h)**: Where to paste moves written the old way (`setServoAngle()` + `delayWithFace()`, e.g. exported from Sesame Studio).
 - **[sesame-json.h](sesame-json.h)**: Small JSON reader for the API (no extra library needed).
 - **[captive-portal.h](captive-portal.h)**: Contains the HTML, CSS, and JS for the web-based remote control interface.
@@ -326,11 +328,11 @@ GET /cmd?motor=1&value=90
 ```http
 GET /getSettings
 # Returns: {"frameDelay":100,"motorCurrentDelay":20,"motorSpeed":"fast","faceFps":8,
-#           "relaxAtRest":true,"volume":60,"speaker":false,"subtrim":[0,0,0,0,0,0,0,0]}
+#           "relaxAtRest":true,"volume":60,"speaker":false,"moveSounds":true,"subtrim":[0,0,0,0,0,0,0,0]}
 
 GET /setSettings?frameDelay=120&motorCurrentDelay=25&motorSpeed=medium&faceFps=10&trim3=-4
 # Values are clamped to safe ranges (frameDelay 20-1000, motorCurrentDelay 0-200,
-# faceFps 1-30, trimN -90..90, volume 0-100), saved on the robot, and the applied settings returned.
+# faceFps 1-30, trimN -90..90, volume 0-100, moveSounds 0/1), saved on the robot, and the applied settings returned.
 ```
 
 `motorSpeed` is the trick speed: `fast` (original), `medium` or `slow` (smoother). Walking always uses the original timing.
@@ -352,7 +354,7 @@ GET /api/status
   "currentCommand": "forward",
   "busy": true,
   "currentFace": "walk",
-  "firmware": "2.1",
+  "firmware": "2.2",
   "networkConnected": true,
   "apIP": "192.168.4.1",
   "networkIP": "192.168.1.100",
@@ -497,10 +499,39 @@ With a [speaker](#speaker-optional) wired in:
 
 ```http
 POST /api/audio/tone
-{"notes": [[880, 100], [0, 50], [1320, 150]]}     (Hz, ms; 0 Hz = a pause; up to 32 notes)
+{"notes": [[880, 100], [0, 50], [440, 300, 1760]]}
+    [Hz, ms] is a note, [0, ms] a pause, [Hz, ms, toHz] a slide; up to 32 notes
 
 POST /api/audio/stop                               (also done by the "stop" command)
 ```
+
+**Sounds kept on the robot** (firmware 2.2; they play with no PC, see [Sounds without the PC](#sounds-without-the-pc)):
+
+```http
+GET /api/sounds
+# {"speaker":true,"moveSounds":true,"effects":["hello","happy",...],
+#  "clips":[{"name":"wave","bytes":19870}],"maxClips":40,"maxClipBytes":524288,
+#  "storage":{"used":612352,"total":1441792}}
+
+POST /api/sound
+{"name": "giggle"}          a saved clip with that name, or else the robot noise
+
+POST /api/sounds/upload?name=wave
+(a form upload of a 16-bit PCM WAV file, up to 512 KB; replaces a clip with the same name)
+
+POST /api/sounds/delete
+{"name": "wave"}
+
+POST /api/command
+{"command": "wave", "sound": true}     the move with its sound ("sound": "giggle" for another one)
+```
+
+```bash
+curl -F "file=@hello.wav" "http://sesame-robot.local/api/sounds/upload?name=hello"
+```
+
+Clip names are 1-24 of `a-z 0-9 - _`. Errors: 400 (bad name or file, with the reason), 404 (no
+such sound), 503 (no speaker), 507 (the robot's storage is full).
 
 **Playing sound:** open a TCP connection to the robot on port 8081 and send a WAV file
 (16-bit PCM, mono or stereo, 8000-48000 Hz). It plays while it arrives, so a long sound
@@ -841,6 +872,31 @@ print before ordering a bigger one. Keep the speaker's wires away from the servo
 **Power:** at full volume the amplifier can draw half an amp on top of the servos. If the robot
 resets while talking and moving, lower the volume (60 is the default) or use an 8 Ω speaker.
 
+### Sounds without the PC
+
+Sesame Brain's voice needs the PC (the AI model and the voice run there). Without it, the robot
+still has sounds of its own:
+
+- **Robot noises:** chirps and beeps made on the robot (hello, happy, excited, giggle, love,
+  tada, yes, no, question, surprised, uhoh, sad, sleepy, boing, robot, beep). Each trick started
+  from the **web page** or the Serial Monitor plays its noise: wave says hello, dance gets
+  excited, dead is sad... (walking doesn't beep). Moves sent by Sesame Brain stay quiet, since
+  it does its own talking. Turn this off with **Sounds with moves** in the web page settings.
+  The **Sounds** panel on the web page has a button for each noise.
+- **Saved voice clips:** short WAV files kept in the robot's flash. A clip named after a move
+  (`wave`, `dance`, `bow`...) is said instead of the noise when the robot does that move from
+  the web page; `boot` is said at start-up, `lowbattery` when the battery gets low. Other clips
+  (jokes, "good night"...) get a button in the **Sounds** panel.
+  - Easiest: Sesame Brain records a starter set with the Windows voice and saves it on the
+    robot: `python -m sesame_brain --install-clips`, or `/clips install` while chatting.
+    `/clip wave Hello Emma!` records your own.
+  - Or upload any WAV in the web page settings (**Save a voice clip**), or with `curl` (above).
+    16-bit PCM, mono, 11025 or 16000 Hz is best: about 22-32 KB per second.
+
+**Room:** with the "Default 4MB with spiffs" partition scheme the robot has about 1.4 MB of file
+space, shared with learned moves: roughly a minute of voice at 11 kHz. The web page settings
+show what is left. At most 40 clips, 512 KB each.
+
 ## Serial Console
 
 Open the Serial Monitor at 115200 baud and type `help`:
@@ -856,6 +912,7 @@ Open the Serial Monitor at 115200 baud and type `help`:
 | `st` / `st <motor> <-90..90>` / `st save` / `st reset` | servo calibration (subtrim) |
 | `batt` | battery voltage |
 | `beep` / `vol <0-100>` | test the speaker / set and save its volume |
+| `sounds` / `sound <name>` | list / play the robot noises and saved clips |
 | `wifi` | Wi-Fi name, password and addresses |
 
 ## Writing Moves in Code

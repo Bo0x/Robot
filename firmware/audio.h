@@ -142,17 +142,22 @@ class PcmConverter {
 
 // A beep: a soft square wave with short fade-in/out so it doesn't click.
 // Fills `count` stereo frames starting at frame `start` of a note lasting
-// `total` frames. freq 0 = silence.
-inline void fillTone(uint16_t freq, uint32_t rate, uint32_t start, uint32_t total, size_t count,
+// `total` frames. freq 0 = silence. If `to` is set (and not freq), the pitch
+// slides smoothly from freq to `to` over the note (robot "bwoop" noises).
+inline void fillTone(uint16_t freq, uint16_t to, uint32_t rate, uint32_t start, uint32_t total, size_t count,
                      int16_t* out, int volume) {
   const int32_t gain = volumeGain(volume);
   const uint32_t fade = rate / 200;  // 5 ms
+  if (to == 0) to = freq;
   for (size_t i = 0; i < count; i++) {
     uint32_t n = start + (uint32_t)i;
     int32_t v = 0;
     if (freq > 0 && n < total) {
-      uint32_t phase = (uint32_t)(((uint64_t)n * freq * 2) / rate);
-      v = (phase & 1) ? -9000 : 9000;
+      // Half-cycles so far, for a pitch going linearly from freq to `to`:
+      // 2 * (freq*n + (to-freq)*n^2 / (2*total)) / rate, in whole numbers.
+      int64_t num = 2 * (int64_t)freq * n * total + ((int64_t)to - freq) * (int64_t)n * n;
+      uint64_t halfCycles = (uint64_t)(num / ((int64_t)total * rate));
+      v = (halfCycles & 1) ? -9000 : 9000;
       uint32_t edge = n < total - n ? n : total - n;
       if (edge < fade) v = v * (int32_t)edge / (int32_t)fade;
     }
@@ -165,6 +170,8 @@ inline void fillTone(uint16_t freq, uint32_t rate, uint32_t start, uint32_t tota
 struct ToneNote {
   uint16_t freq;  // Hz, 0 = rest
   uint16_t ms;
+  uint16_t to;    // Hz at the end of the note (a slide); 0 = same as freq
+  constexpr ToneNote(uint16_t f = 0, uint16_t m = 0, uint16_t t = 0) : freq(f), ms(m), to(t) {}
 };
 
 static const uint8_t MAX_TONE_NOTES = 32;

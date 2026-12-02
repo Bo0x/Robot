@@ -21,6 +21,7 @@ struct JsonValue {
   std::vector<JsonValue> items;   // array elements, or object values
   std::vector<std::string> keys;  // object keys (same order as items)
 
+  bool isBool() const { return type == BOOL; }
   bool isNum() const { return type == NUM; }
   bool isStr() const { return type == STR; }
   bool isObj() const { return type == OBJ; }

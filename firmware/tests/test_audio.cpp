@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "../audio.h"
+#include "../sound-effects.h"
+#include "../movement-sequences.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(cond)                                                     \
@@ -124,7 +126,7 @@ static void testTones() {
   std::vector<int16_t> buf(total * 2);
   for (uint32_t pos = 0; pos < total; pos += 256) {
     size_t n = total - pos < 256 ? total - pos : 256;
-    fillTone(1000, rate, pos, total, n, &buf[pos * 2], 100);
+    fillTone(1000, 0, rate, pos, total, n, &buf[pos * 2], 100);
   }
   CHECK(buf[0] == 0);                        // fades in: no click
   CHECK(abs(buf[(total / 2) * 2]) == 9000);  // full level in the middle
@@ -133,18 +135,79 @@ static void testTones() {
     if ((buf[2 * i] > 0) != (buf[2 * (i - 1)] > 0) && buf[2 * i] != 0 && buf[2 * (i - 1)] != 0) crossings++;
   }
   CHECK(crossings >= 190 && crossings <= 201);  // 1000 Hz for 0.1 s: ~200 sign changes
-  fillTone(0, rate, 0, total, 256, &buf[0], 100);
+  fillTone(0, 0, rate, 0, total, 256, &buf[0], 100);
   bool silent = true;
   for (int i = 0; i < 512; i++) silent = silent && buf[i] == 0;
   CHECK(silent);
-  fillTone(1000, rate, 0, total, 256, &buf[0], 0);
+  fillTone(1000, 0, rate, 0, total, 256, &buf[0], 0);
   CHECK(buf[400] == 0);  // volume 0
+}
+
+// Sign changes of a tone between two frames.
+static int countCrossings(const std::vector<int16_t>& buf, uint32_t from, uint32_t to) {
+  int crossings = 0;
+  for (uint32_t i = from + 1; i < to; i++) {
+    if ((buf[2 * i] > 0) != (buf[2 * (i - 1)] > 0) && buf[2 * i] != 0 && buf[2 * (i - 1)] != 0) crossings++;
+  }
+  return crossings;
+}
+
+static void testSlides() {
+  printf("slides (robot noises)\n");
+  const uint32_t rate = 16000;
+  const uint32_t total = 16000;  // 1 s from 500 Hz up to 1500 Hz
+  std::vector<int16_t> buf(total * 2);
+  for (uint32_t pos = 0; pos < total; pos += 256) {
+    size_t n = total - pos < 256 ? total - pos : 256;
+    fillTone(500, 1500, rate, pos, total, n, &buf[pos * 2], 100);
+  }
+  // 0.1 s at the start is ~500-600 Hz, at the end ~1400-1500 Hz.
+  int start = countCrossings(buf, 0, 1600), end = countCrossings(buf, total - 1600, total);
+  CHECK(start >= 95 && start <= 115);
+  CHECK(end >= 275 && end <= 305);
+  // Overall: average pitch 1000 Hz -> about 2000 sign changes in the second.
+  int all = countCrossings(buf, 0, total);
+  CHECK(all >= 1990 && all <= 2010);
+  // Slides down work too, and long high notes don't overflow.
+  std::vector<int16_t> down(2000 * 2);
+  fillTone(8000, 20, rate, 0, 32000, 2000, &down[0], 100);
+  CHECK(countCrossings(down, 0, 2000) > 1500);
+}
+
+static void testEffects() {
+  printf("robot noise table, move reactions, clip names\n");
+  for (uint8_t i = 0; i < SOUND_EFFECT_COUNT; i++) {
+    const SoundEffect& fx = SOUND_EFFECTS[i];
+    CHECK(fx.count > 0 && fx.count <= MAX_TONE_NOTES);
+    uint32_t ms = 0;
+    for (uint8_t k = 0; k < fx.count; k++) {
+      ms += fx.notes[k].ms;
+      CHECK(fx.notes[k].freq <= 8000 && fx.notes[k].to <= 8000 && fx.notes[k].ms >= 10);
+    }
+    CHECK(ms > 100 && ms < 2500);  // short noises
+    CHECK(validClipName(fx.name));
+    CHECK(findSoundEffect(fx.name) == &fx);
+  }
+  CHECK(findSoundEffect("nope") == nullptr);
+  CHECK(FX_HELLO[0].to == 1400 && FX_HELLO[1].freq == 0 && FX_HELLO[1].to == 0);
+  // Every built-in trick has a noise, and every reaction names a real noise.
+  for (uint8_t i = 0; i < BUILTIN_MOVE_COUNT; i++) {
+    const char* fx = reactionEffect(BUILTIN_MOVES[i].name);
+    CHECK(fx != nullptr && findSoundEffect(fx) != nullptr);
+  }
+  CHECK(findSoundEffect(reactionEffect("boot")) && findSoundEffect(reactionEffect("lowbattery")));
+  CHECK(reactionEffect("forward") == nullptr);  // no beep at every step
+  CHECK(validClipName("wave") && validClipName("joke_1") && validClipName("good-night"));
+  CHECK(!validClipName("") && !validClipName("Wave") && !validClipName("../x") && !validClipName("a b") &&
+        !validClipName("a.wav") && !validClipName("abcdefghijklmnopqrstuvwxy"));
 }
 
 int main() {
   testWavHeader();
   testConverter();
   testTones();
+  testSlides();
+  testEffects();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

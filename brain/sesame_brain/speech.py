@@ -13,6 +13,7 @@ are generated here (no sound files needed).
 
 from __future__ import annotations
 
+import array
 import io
 import math
 import os
@@ -338,6 +339,76 @@ def render_laugh(voice: str | None = None, rng=random) -> bytes | None:
     if shutil.which("espeak"):
         return _render_espeak(text, "-p", "90", "-s", "200")
     return None
+
+
+# ---------------------------------------------------------------------------
+# Clips to keep on the robot (clips.py): small, mono, trimmed and loud enough
+# ---------------------------------------------------------------------------
+
+CLIP_RATE = 11025  # plenty for a voice on a small speaker; half the space of 22 kHz
+
+
+def to_clip(data: bytes | None, rate: int = CLIP_RATE, max_seconds: float = 8.0) -> bytes | None:
+    """Mono 16-bit WAV at `rate`, silence trimmed from both ends, loudness evened out."""
+    if not data:
+        return None
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            channels, width, src_rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+    except (wave.Error, EOFError):
+        return None
+    if width != 2 or not raw:
+        return None
+    pcm = array.array("h")
+    pcm.frombytes(raw[: len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    if channels > 1:
+        pcm = array.array("h", (sum(pcm[i:i + channels]) // channels
+                                for i in range(0, len(pcm) - channels + 1, channels)))
+    # Trim quiet ends, keeping 40 ms.
+    loud = [i for i in range(len(pcm)) if abs(pcm[i]) > 400]
+    if not loud:
+        return None
+    pad = src_rate * 40 // 1000
+    pcm = pcm[max(0, loud[0] - pad): loud[-1] + pad]
+    # Resample (linear) and limit the length.
+    n_out = min(int(len(pcm) * rate / src_rate), int(rate * max_seconds))
+    step = src_rate / rate
+    out = []
+    for i in range(n_out):
+        x = i * step
+        j = int(x)
+        a = pcm[j]
+        b = pcm[j + 1] if j + 1 < len(pcm) else a
+        out.append(a + (b - a) * (x - j))
+    peak = max((abs(v) for v in out), default=0)
+    gain = min(4.0, 29000 / peak) if peak else 1.0
+    fade = min(len(out) // 2, rate // 100)  # 10 ms: no click at the ends
+    for i in range(fade):
+        out[i] *= i / fade
+        out[-1 - i] *= i / fade
+    res = array.array("h", (int(max(-32767, min(32767, v * gain))) for v in out))
+    if sys.byteorder == "big":
+        res.byteswap()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(res.tobytes())
+    return buf.getvalue()
+
+
+def silence(ms: int, rate: int = CLIP_RATE) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\0\0" * (rate * ms // 1000))
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------

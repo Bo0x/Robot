@@ -181,6 +181,8 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
     .status-line.warn { color: #e74c3c; }
     .custom-move { display: flex; gap: 6px; }
+    .sound-label { font-size: 12px; color: #aaa; margin: 10px 0 6px; }
+    .hint { font-size: 12px; color: #aaa; margin-top: 6px; }
     .custom-move .btn-pose { flex: 1; }
     .btn-delete {
       background: #444;
@@ -429,6 +431,17 @@ const char index_html[] PROGMEM = R"rawliteral(
         </div>
       </div>
 
+      <!-- Sounds: robot noises and saved voice clips (play without the PC) -->
+      <div class="section" id="soundsSection" style="display:none;">
+        <div class="section-title">Sounds</div>
+        <div class="sound-label">Robot noises</div>
+        <div class="grid" id="noiseButtons"></div>
+        <div id="clipsBlock" style="display:none;">
+          <div class="sound-label">Saved voice clips</div>
+          <div class="grid" id="clipButtons"></div>
+        </div>
+      </div>
+
       <!-- Custom moves (uploaded with POST /api/moves, e.g. invented by Sesame Brain) -->
       <div class="section" id="myMovesSection" style="display:none;">
         <div class="section-title">My Moves</div>
@@ -481,6 +494,16 @@ const char index_html[] PROGMEM = R"rawliteral(
         <input type="range" id="volume" min="0" max="100" value="60"
                oninput="document.getElementById('volumeValue').textContent = this.value">
         <button class="btn-pose" style="margin-top:8px;" onclick="testSpeaker()">Test speaker</button>
+        <label style="margin-top:12px;">
+          <input type="checkbox" id="moveSounds" style="width:auto; margin-right:8px;">
+          Sounds with moves (a noise, or the saved clip with the move's name)
+        </label>
+        <label>Save a voice clip (16-bit WAV, up to 512 KB):</label>
+        <input type="file" id="clipFile" accept=".wav,audio/wav">
+        <input type="text" id="clipName" placeholder="name, e.g. wave or hello" maxlength="24">
+        <button class="btn-pose" style="margin-top:8px;" onclick="uploadClip()">Save clip on the robot</button>
+        <div class="hint" id="clipResult">Tip: name a clip after a move (wave, dance, bow...) and the robot says it when it does that move. Sesame Brain can make clips for you: /clips install.</div>
+        <div class="hint" id="clipStorage"></div>
       </div>
 
       <div class="settings-section">
@@ -596,6 +619,7 @@ document.addEventListener('DOMContentLoaded', () => {
   loadTheme();
   buildTrimGrid();
   loadMyMoves();
+  loadSounds();
   refreshStatus();
   setInterval(refreshStatus, 4000);
 });
@@ -668,6 +692,84 @@ function loadMyMoves() {
     });
     document.getElementById('myMovesSection').style.display = names.length ? 'block' : 'none';
   }).catch(() => {});
+}
+
+// Robot noises and saved clips: they play on the robot, no PC needed.
+function loadSounds() {
+  fetch('/api/sounds').then(r => r.json()).then(d => {
+    document.getElementById('soundsSection').style.display = d.speaker ? 'block' : 'none';
+    const noises = document.getElementById('noiseButtons');
+    noises.textContent = '';
+    (d.effects || []).filter(n => n !== 'boot').forEach(n => {
+      const b = document.createElement('button');
+      b.className = 'btn-pose';
+      b.textContent = n;
+      b.onclick = () => playSound(n);
+      noises.appendChild(b);
+    });
+    const clips = document.getElementById('clipButtons');
+    clips.textContent = '';
+    (d.clips || []).forEach(c => {
+      const row = document.createElement('div');
+      row.className = 'custom-move';
+      const b = document.createElement('button');
+      b.className = 'btn-pose';
+      b.textContent = c.name.replace(/[_-]/g, ' ');  // textContent: names are user data
+      b.onclick = () => playSound(c.name);
+      const del = document.createElement('button');
+      del.className = 'btn-delete';
+      del.textContent = '\u2715';
+      del.title = 'Delete';
+      del.onclick = () => deleteClip(c.name);
+      row.appendChild(b);
+      row.appendChild(del);
+      clips.appendChild(row);
+    });
+    document.getElementById('clipsBlock').style.display = (d.clips || []).length ? 'block' : 'none';
+    const st = document.getElementById('clipStorage');
+    if (d.storage) {
+      const free = Math.max(0, d.storage.total - d.storage.used);
+      st.textContent = (d.clips || []).length + ' clips saved. Free space: ' + Math.round(free / 1024) +
+        ' KB (about ' + Math.round(free / 22050) + ' s of voice).';
+    } else {
+      st.textContent = 'File storage is not available on this robot.';
+    }
+  }).catch(() => {});
+}
+
+function playSound(name) {
+  fetch('/api/sound', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name })
+  }).catch(console.log);
+}
+
+function deleteClip(name) {
+  if (!confirm('Delete the clip "' + name + '"?')) return;
+  fetch('/api/sounds/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name })
+  }).then(() => loadSounds()).catch(console.log);
+}
+
+function uploadClip() {
+  const file = document.getElementById('clipFile').files[0];
+  const name = document.getElementById('clipName').value.trim().toLowerCase();
+  const result = document.getElementById('clipResult');
+  if (!file) { result.textContent = 'Choose a WAV file first.'; return; }
+  if (!/^[a-z0-9_-]{1,24}$/.test(name)) { result.textContent = 'Name: letters, numbers, - and _ only.'; return; }
+  const form = new FormData();
+  form.append('file', file, name + '.wav');
+  result.textContent = 'Saving...';
+  fetch('/api/sounds/upload?name=' + encodeURIComponent(name), { method: 'POST', body: form })
+    .then(r => r.json())
+    .then(d => {
+      result.textContent = d.error ? 'Not saved: ' + d.error : 'Saved "' + d.name + '" (' + d.seconds + ' s).';
+      loadSounds();
+    })
+    .catch(() => { result.textContent = 'Upload failed.'; });
 }
 
 function deleteMove(name) {
@@ -793,6 +895,8 @@ function openSettings() {
     document.getElementById('speakerSection').style.display = data.speaker ? 'block' : 'none';
     document.getElementById('volume').value = data.volume ?? 60;
     document.getElementById('volumeValue').textContent = data.volume ?? 60;
+    document.getElementById('moveSounds').checked = data.moveSounds !== false;
+    if (data.speaker) loadSounds();
     (data.subtrim || []).forEach((v, i) => {
       const el = document.getElementById('trim' + i);
       if (el) el.value = v;
@@ -878,6 +982,7 @@ function saveSettings() {
   params.set('motorSpeed', document.getElementById('motorSpeed').value);
   params.set('relaxAtRest', document.getElementById('relaxAtRest').checked ? '1' : '0');
   params.set('volume', document.getElementById('volume').value);
+  params.set('moveSounds', document.getElementById('moveSounds').checked ? '1' : '0');
   for (let i = 0; i < 8; i++) params.set('trim' + i, document.getElementById('trim' + i).value || 0);
   
   // Save theme color

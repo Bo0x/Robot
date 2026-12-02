@@ -1,4 +1,6 @@
-// Sesame Robot firmware 2.0
+// Sesame Robot firmware 2.2 (2.1: optional speaker; 2.2: robot noises and
+// saved voice clips that play without the PC)
+//
 //
 // What's new compared to 1.x:
 //   - Non-blocking motion: moves never freeze the web server, Stop works at any
@@ -34,7 +36,7 @@
 #include "captive-portal.h"
 #include "speaker.h"
 
-#define FIRMWARE_VERSION "2.1"
+#define FIRMWARE_VERSION "2.2"
 
 // --- Access Point Configuration ---
 // The network the robot creates. Leave AP_PASS empty to give this robot its own
@@ -80,6 +82,7 @@ struct Settings {
   uint8_t faceFps = 8;
   bool relaxAtRest = true;         // let the servos go limp after "rest"
   uint8_t volume = 60;             // speaker volume 0-100 (only with a speaker)
+  bool moveSounds = true;          // noise or saved clip with moves from the web page / serial
   int8_t subtrim[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
 Settings settings;
@@ -376,6 +379,42 @@ void sendCmdResult(CmdResult r, bool json) {
 }
 
 // ======================================================================
+// Sounds without the PC: saved clips and robot noises (speaker.h)
+// ======================================================================
+
+static const char* const CLIP_UPLOAD_TMP = "/clip-upload.tmp";  // a clip while it arrives
+
+bool clipExists(const char* name) {
+  return fsOk && validClipName(name) && LittleFS.exists(clipPath(name));
+}
+
+// Plays a saved clip, or else a robot noise, with that name.
+bool playSound(const String& name) {
+  if (clipExists(name.c_str())) return speakerPlayClip(name.c_str());
+  return speakerEffect(name.c_str());
+}
+
+// The sound for a move or event ("wave", "boot", "lowbattery"): a saved clip
+// with that name if there is one, else the matching robot noise.
+void playReaction(const String& event) {
+  if (!speakerAvailable()) return;
+  if (clipExists(event.c_str())) {
+    speakerPlayClip(event.c_str());
+    return;
+  }
+  const char* fx = reactionEffect(event.c_str());
+  if (fx) speakerEffect(fx);
+}
+
+// A move started from the web page or the serial console: add its sound.
+// (Moves from Sesame Brain don't: it does its own talking.)
+CmdResult runCommandWithSound(const String& cmd) {
+  CmdResult r = runCommand(cmd);
+  if (r == CMD_OK && settings.moveSounds) playReaction(cmd);
+  return r;
+}
+
+// ======================================================================
 // Legacy (blocking) moves - see legacy-moves.h
 // ======================================================================
 
@@ -456,6 +495,7 @@ void loadSettings() {
   settings.faceFps = (uint8_t)constrain(prefs.getInt("fps", 8), 1, 30);
   settings.relaxAtRest = prefs.getBool("relax", true);
   settings.volume = (uint8_t)constrain(prefs.getInt("vol", 60), 0, 100);
+  settings.moveSounds = prefs.getBool("msnd", true);
   int8_t trim[8];
   if (prefs.getBytesLength("trim") == sizeof(trim) && prefs.getBytes("trim", trim, sizeof(trim)) == sizeof(trim)) {
     for (int i = 0; i < 8; i++) settings.subtrim[i] = (int8_t)constrain(trim[i], -90, 90);
@@ -470,6 +510,7 @@ void saveSettings() {
   prefs.putInt("fps", settings.faceFps);
   prefs.putBool("relax", settings.relaxAtRest);
   prefs.putInt("vol", settings.volume);
+  prefs.putBool("msnd", settings.moveSounds);
   prefs.putBytes("trim", settings.subtrim, sizeof(settings.subtrim));
 }
 
@@ -514,6 +555,8 @@ void loadCustomMoves() {
     return;
   }
   if (!LittleFS.exists("/moves")) LittleFS.mkdir("/moves");
+  if (!LittleFS.exists("/sounds")) LittleFS.mkdir("/sounds");
+  LittleFS.remove(CLIP_UPLOAD_TMP);  // left over from an upload cut short
   File dir = LittleFS.open("/moves");
   if (!dir || !dir.isDirectory()) return;
   File f = dir.openNextFile();
@@ -540,9 +583,9 @@ void handleRoot() {
 void handleCommandWeb() {
   // Commands start immediately and never block, so the reply is instant.
   if (server.hasArg("pose")) {
-    sendCmdResult(runCommand(server.arg("pose")), false);
+    sendCmdResult(runCommandWithSound(server.arg("pose")), false);
   } else if (server.hasArg("go")) {
-    sendCmdResult(runCommand(server.arg("go")), false);
+    sendCmdResult(runCommandWithSound(server.arg("go")), false);
   } else if (server.hasArg("stop")) {
     sendCmdResult(runCommand("stop"), false);
   } else if (server.hasArg("motor") && server.hasArg("value")) {
@@ -577,6 +620,7 @@ String settingsJson() {
   json += ",\"relaxAtRest\":" + String(settings.relaxAtRest ? "true" : "false");
   json += ",\"volume\":" + String(settings.volume);
   json += ",\"speaker\":" + String(speakerAvailable() ? "true" : "false");
+  json += ",\"moveSounds\":" + String(settings.moveSounds ? "true" : "false");
   json += ",\"subtrim\":[";
   for (int i = 0; i < 8; i++) {
     if (i) json += ",";
@@ -603,6 +647,7 @@ void handleSetSettings() {
   }
   if (server.hasArg("relaxAtRest")) settings.relaxAtRest = server.arg("relaxAtRest") == "1" || server.arg("relaxAtRest") == "true";
   if (server.hasArg("volume")) settings.volume = (uint8_t)constrain(server.arg("volume").toInt(), 0, 100);
+  if (server.hasArg("moveSounds")) settings.moveSounds = server.arg("moveSounds") == "1" || server.arg("moveSounds") == "true";
   for (int i = 0; i < 8; i++) {
     String key = "trim" + String(i);
     if (server.hasArg(key)) settings.subtrim[i] = (int8_t)constrain(server.arg(key).toInt(), -90, 90);
@@ -660,11 +705,17 @@ void sendError(int code, const String& msg) {
 }
 
 // POST /api/command {"command":"dance"} or {"face":"happy"} or both.
+// Optional "sound": true (the move's own sound) or a sound name ("giggle").
 void handleApiCommand() {
   JsonValue root;
   if (!readJsonBody(root)) return;
   const JsonValue* cmd = root.get("command");
   const JsonValue* face = root.get("face");
+  const JsonValue* sound = root.get("sound");
+  if (sound && !sound->isBool() && !sound->isStr()) {
+    sendError(400, "sound must be true or a sound name");
+    return;
+  }
   if (face && (!face->isStr() || !faceExists(face->s.c_str()))) {
     sendError(400, "Unknown face");
     return;
@@ -692,6 +743,10 @@ void handleApiCommand() {
   }
   CmdResult r = runCommand(String(cmd->s.c_str()));
   if (r == CMD_OK && face) setFace(String(face->s.c_str()));
+  if (r == CMD_OK && sound) {
+    if (sound->isStr()) playSound(String(sound->s.c_str()));
+    else if (sound->b) playReaction(String(cmd->s.c_str()));
+  }
   sendCmdResult(r, true);
 }
 
@@ -752,7 +807,8 @@ void handleJoints() {
   server.send(200, "application/json", "{\"status\":\"ok\"}");
 }
 
-// POST /api/audio/tone {"notes":[[880,100],[0,50],[1320,150]]}  (Hz, ms; 0 Hz = pause)
+// POST /api/audio/tone {"notes":[[880,100],[0,50],[440,300,1760]]}
+// [Hz, ms] is a note, 0 Hz a pause, [Hz, ms, toHz] a slide.
 void handleAudioTone() {
   JsonValue root;
   if (!readJsonBody(root)) return;
@@ -764,13 +820,16 @@ void handleAudioTone() {
   ToneNote list[MAX_TONE_NOTES];
   for (size_t i = 0; i < notes->items.size(); i++) {
     const JsonValue& n = notes->items[i];
-    if (!n.isArr() || n.items.size() != 2 || !n.items[0].isNum() || !n.items[1].isNum() ||
-        n.items[0].n < 0 || n.items[0].n > 8000 || n.items[1].n < 10 || n.items[1].n > 2000) {
-      sendError(400, "each note is [Hz 0-8000, ms 10-2000]");
+    bool slide = n.isArr() && n.items.size() == 3;
+    if (!n.isArr() || (n.items.size() != 2 && !slide) || !n.items[0].isNum() || !n.items[1].isNum() ||
+        n.items[0].n < 0 || n.items[0].n > 8000 || n.items[1].n < 10 || n.items[1].n > 2000 ||
+        (slide && (!n.items[2].isNum() || n.items[2].n < 20 || n.items[2].n > 8000))) {
+      sendError(400, "each note is [Hz 0-8000, ms 10-2000] or [Hz, ms, slide to Hz 20-8000]");
       return;
     }
     list[i].freq = (uint16_t)n.items[0].n;
     list[i].ms = (uint16_t)n.items[1].n;
+    list[i].to = slide ? (uint16_t)n.items[2].n : 0;
   }
   if (!speakerTones(list, notes->items.size())) {
     sendError(503, "no speaker (see board-config.h)");
@@ -782,6 +841,176 @@ void handleAudioTone() {
 // POST /api/audio/stop
 void handleAudioStop() {
   speakerStop();
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+// ----------------------------------------------------------------------
+// Sounds: robot noises and saved clips (they play without the PC)
+// ----------------------------------------------------------------------
+
+File clipUploadFile;
+String clipUploadName;
+String clipUploadError;
+uint32_t clipUploadBytes = 0;
+
+// Calls fn(name, bytes) for each saved clip.
+template <class Fn>
+void forEachClip(Fn fn) {
+  if (!fsOk) return;
+  File dir = LittleFS.open("/sounds");
+  if (!dir || !dir.isDirectory()) return;
+  File f = dir.openNextFile();
+  while (f) {
+    String name = f.name();
+    name = name.substring(name.lastIndexOf('/') + 1);  // older cores give the full path
+    if (!f.isDirectory() && name.endsWith(".wav")) {
+      name = name.substring(0, name.length() - 4);
+      if (validClipName(name.c_str())) fn(name, (uint32_t)f.size());
+    }
+    f = dir.openNextFile();
+  }
+}
+
+int countClips() {
+  int n = 0;
+  forEachClip([&](const String&, uint32_t) { n++; });
+  return n;
+}
+
+// Before a clip file is replaced or deleted: make sure it isn't playing.
+void quietForFileChange() {
+  if (!speakerIsPlaying()) return;
+  speakerStop();
+  for (int i = 0; i < 50 && speakerIsPlaying(); i++) delay(10);
+}
+
+// GET /api/sounds -> robot noises, saved clips and free space.
+void handleSounds() {
+  String json = "{\"speaker\":" + String(speakerAvailable() ? "true" : "false");
+  json += ",\"moveSounds\":" + String(settings.moveSounds ? "true" : "false");
+  json += ",\"effects\":[";
+  for (uint8_t i = 0; i < SOUND_EFFECT_COUNT; i++) {
+    if (i) json += ",";
+    json += "\"" + String(SOUND_EFFECTS[i].name) + "\"";
+  }
+  json += "],\"clips\":[";
+  bool first = true;
+  forEachClip([&](const String& name, uint32_t bytes) {
+    if (!first) json += ",";
+    first = false;
+    json += "{\"name\":\"" + jsonEscape(name) + "\",\"bytes\":" + String(bytes) + "}";
+  });
+  json += "],\"maxClips\":" + String(MAX_CLIPS) + ",\"maxClipBytes\":" + String(MAX_CLIP_BYTES);
+  if (fsOk) {
+    json += ",\"storage\":{\"used\":" + String((uint32_t)LittleFS.usedBytes()) +
+            ",\"total\":" + String((uint32_t)LittleFS.totalBytes()) + "}";
+  }
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+// POST /api/sound {"name":"giggle"} plays a saved clip, or else a robot noise.
+void handleSoundPlay() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  const JsonValue* name = root.get("name");
+  if (!name || !name->isStr()) {
+    sendError(400, "Missing name");
+    return;
+  }
+  if (!speakerAvailable()) {
+    sendError(503, "no speaker (see board-config.h)");
+    return;
+  }
+  if (!playSound(String(name->s.c_str()))) {
+    sendError(404, "no sound with that name");
+    return;
+  }
+  recordInput();
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+void clipUploadFail(const String& err) {
+  if (clipUploadError.length() == 0) clipUploadError = err;
+  if (clipUploadFile) clipUploadFile.close();
+  if (fsOk) LittleFS.remove(CLIP_UPLOAD_TMP);
+}
+
+// POST /api/sounds/upload?name=wave, a WAV file sent as a form upload.
+// Received in pieces straight into a file (a clip is too big for memory).
+void handleClipUploadData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    clipUploadError = "";
+    clipUploadBytes = 0;
+    clipUploadName = server.arg("name");
+    if (!fsOk) clipUploadFail("no file storage on this robot");
+    else if (!validClipName(clipUploadName.c_str())) clipUploadFail("name: 1-24 of a-z 0-9 - _");
+    else if (!clipExists(clipUploadName.c_str()) && countClips() >= MAX_CLIPS) clipUploadFail("too many clips (max 40)");
+    else {
+      clipUploadFile = LittleFS.open(CLIP_UPLOAD_TMP, "w");
+      if (!clipUploadFile) clipUploadFail("could not create the file");
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (clipUploadError.length() || !clipUploadFile) return;
+    clipUploadBytes += up.currentSize;
+    if (clipUploadBytes > MAX_CLIP_BYTES) clipUploadFail("clip too big (max 512 KB)");
+    else if (clipUploadFile.write(up.buf, up.currentSize) != up.currentSize) clipUploadFail("the robot's storage is full");
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (clipUploadFile) clipUploadFile.close();
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    clipUploadFail("upload interrupted");
+  }
+}
+
+void handleClipUploadDone() {
+  if (clipUploadError.length()) {
+    String err = clipUploadError;
+    clipUploadError = "";
+    sendError(err.startsWith("the robot's storage") ? 507 : 400, err);
+    return;
+  }
+  if (!fsOk || !LittleFS.exists(CLIP_UPLOAD_TMP)) {
+    sendError(400, "no file received (send it as a form upload)");
+    return;
+  }
+  // Only keep what the speaker can play.
+  File f = LittleFS.open(CLIP_UPLOAD_TMP, "r");
+  FileSource src = {&f};
+  WavFormat fmt;
+  std::string err;
+  bool ok = f && readWavHeader(src, fmt, err);
+  if (f) f.close();
+  if (!ok) {
+    LittleFS.remove(CLIP_UPLOAD_TMP);
+    sendError(400, String("not a playable WAV: ") + err.c_str());
+    return;
+  }
+  String path = clipPath(clipUploadName.c_str());
+  quietForFileChange();
+  LittleFS.remove(path);
+  if (!LittleFS.rename(CLIP_UPLOAD_TMP, path)) {
+    LittleFS.remove(CLIP_UPLOAD_TMP);
+    sendError(500, "could not save the clip");
+    return;
+  }
+  uint32_t bytesPerSec = (uint32_t)fmt.sampleRate * fmt.channels * 2;
+  float secs = bytesPerSec ? (float)fmt.dataBytes / bytesPerSec : 0;
+  server.send(200, "application/json", "{\"status\":\"ok\",\"name\":\"" + jsonEscape(clipUploadName) +
+              "\",\"bytes\":" + String(clipUploadBytes) + ",\"seconds\":" + String(secs, 1) + "}");
+}
+
+// POST /api/sounds/delete {"name":"wave"}
+void handleClipDelete() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  const JsonValue* name = root.get("name");
+  if (!name || !name->isStr() || !clipExists(name->s.c_str())) {
+    sendError(404, "no clip with that name");
+    return;
+  }
+  quietForFileChange();
+  LittleFS.remove(clipPath(name->s.c_str()));
   server.send(200, "application/json", "{\"status\":\"ok\"}");
 }
 
@@ -1217,7 +1446,9 @@ void updateBattery(unsigned long now) {
   // Servo current makes the voltage dip briefly: require 5 low readings in a row.
   lowCount = batteryVolts < BATTERY_LOW_V ? (uint8_t)min(lowCount + 1, 10) : 0;
   critCount = batteryVolts < BATTERY_CUTOFF_V ? (uint8_t)min(critCount + 1, 10) : 0;
+  bool wasLow = batteryLow;
   batteryLow = lowCount >= 5 || (batteryLow && batteryVolts < BATTERY_LOW_V + 0.2f);
+  if (batteryLow && !wasLow) playReaction("lowbattery");
   bool wasCritical = batteryCritical;
   batteryCritical = critCount >= 5 || (batteryCritical && batteryVolts < BATTERY_CUTOFF_V + 0.3f);
   if (batteryCritical && !wasCritical) {
@@ -1319,6 +1550,10 @@ void setup() {
   server.on("/api/moves/delete", handleMoveDelete);
   server.on("/api/audio/tone", handleAudioTone);
   server.on("/api/audio/stop", handleAudioStop);
+  server.on("/api/sounds", handleSounds);
+  server.on("/api/sound", handleSoundPlay);
+  server.on("/api/sounds/upload", HTTP_POST, handleClipUploadDone, handleClipUploadData);
+  server.on("/api/sounds/delete", handleClipDelete);
 
   // WiFi provisioning endpoints (runtime network setup from the web UI)
   server.on("/api/wifi/scan", handleWifiScan);
@@ -1334,8 +1569,6 @@ void setup() {
   if (SPEAKER_BCLK_PIN >= 0) {
     if (speakerBegin()) {
       speakerSetVolume(settings.volume);
-      static const ToneNote hello[] = {{880, 70}, {0, 30}, {1320, 70}, {0, 30}, {1760, 120}};
-      speakerTones(hello, sizeof(hello) / sizeof(hello[0]));
       Serial.println("Speaker ready on port " + String(AUDIO_PORT));
     } else {
       Serial.println(F("Speaker: I2S could not start (check the pins in board-config.h)."));
@@ -1358,6 +1591,7 @@ void setup() {
 
   customMoves.reserve(MAX_CUSTOM_MOVES);
   loadCustomMoves();
+  playReaction("boot");  // the start-up chirp, or the saved "boot" clip
 
   // Show rest face on startup without moving motors
   setFace("rest");
@@ -1413,6 +1647,7 @@ void printSerialHelp() {
   Serial.println(F("  st save / st reset              save subtrim on the robot / reset to 0"));
   Serial.println(F("  batt                            battery voltage"));
   Serial.println(F("  beep / vol <0-100>              test the speaker / set and save its volume"));
+  Serial.println(F("  sounds / sound <name>           list / play robot noises and saved clips"));
   Serial.println(F("  wifi                            Wi-Fi name, password and addresses"));
 }
 
@@ -1445,7 +1680,7 @@ void runSerialCommand(const char* buf) {
   recordInput();
   for (size_t i = 0; i < sizeof(SHORT_COMMANDS) / sizeof(SHORT_COMMANDS[0]); i++) {
     if (strcmp(buf, SHORT_COMMANDS[i].shortName) == 0) {
-      runCommand(SHORT_COMMANDS[i].command);
+      runCommandWithSound(SHORT_COMMANDS[i].command);
       return;
     }
   }
@@ -1454,7 +1689,7 @@ void runSerialCommand(const char* buf) {
   } else if (strcmp(buf, "stop") == 0) {
     runCommand("stop");
   } else if (strncmp(buf, "run ", 4) == 0) {
-    CmdResult r = runCommand(String(buf + 4));
+    CmdResult r = runCommandWithSound(String(buf + 4));
     if (r == CMD_UNKNOWN) Serial.println("Unknown move. Type help.");
     else if (r == CMD_LOW_BATTERY) Serial.println("Battery too low.");
   } else if (strncmp(buf, "face ", 5) == 0 || strncmp(buf, "fc ", 3) == 0) {
@@ -1500,8 +1735,17 @@ void runSerialCommand(const char* buf) {
     if (BATTERY_ADC_PIN < 0) Serial.println("Battery monitoring is off (see board-config.h).");
     else { Serial.print(batteryVolts, 2); Serial.println(" V"); }
   } else if (strcmp(buf, "beep") == 0) {
-    static const ToneNote beep[] = {{660, 120}, {0, 40}, {990, 180}};
-    if (!speakerTones(beep, 3)) Serial.println("No speaker (see board-config.h).");
+    if (!speakerEffect("beep")) Serial.println("No speaker (see board-config.h).");
+  } else if (strcmp(buf, "sounds") == 0) {
+    Serial.print("Robot noises:");
+    for (uint8_t i = 0; i < SOUND_EFFECT_COUNT; i++) Serial.print(String(" ") + SOUND_EFFECTS[i].name);
+    Serial.print("\nSaved clips:");
+    int n = 0;
+    forEachClip([&](const String& name, uint32_t) { Serial.print(" " + name); n++; });
+    Serial.println(n ? "" : " none");
+  } else if (strncmp(buf, "sound ", 6) == 0) {
+    if (!speakerAvailable()) Serial.println("No speaker (see board-config.h).");
+    else if (!playSound(String(buf + 6))) Serial.println("No such sound. Type sounds.");
   } else if (strncmp(buf, "vol ", 4) == 0) {
     if (sscanf(buf + 4, "%d", &angle) == 1 && angle >= 0 && angle <= 100) {
       settings.volume = (uint8_t)angle;

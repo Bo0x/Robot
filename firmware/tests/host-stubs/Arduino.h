@@ -60,6 +60,10 @@ class String {
   bool reserve(unsigned int n) { s_.reserve(n); return true; }
   bool equalsIgnoreCase(const String& o) const { return strcasecmp(s_.c_str(), o.s_.c_str()) == 0; }
   bool startsWith(const String& p) const { return s_.compare(0, p.s_.size(), p.s_) == 0; }
+  bool endsWith(const String& p) const { return s_.size() >= p.s_.size() && s_.compare(s_.size() - p.s_.size(), p.s_.size(), p.s_) == 0; }
+  int lastIndexOf(char c) const { size_t i = s_.rfind(c); return i == std::string::npos ? -1 : (int)i; }
+  String substring(unsigned int from) const { return String(s_.substr(from < s_.size() ? from : s_.size()).c_str()); }
+  String substring(unsigned int from, unsigned int to) const { return String(s_.substr(from, to - from).c_str()); }
   long toInt() const { return atol(s_.c_str()); }
   float toFloat() const { return atof(s_.c_str()); }
  private:
@@ -122,6 +126,7 @@ QueueHandle_t xQueueCreate(UBaseType_t, UBaseType_t);
 BaseType_t xQueueSend(QueueHandle_t, const void*, TickType_t);
 BaseType_t xQueueReceive(QueueHandle_t, void*, TickType_t);
 BaseType_t xQueueReset(QueueHandle_t);
+BaseType_t xQueueOverwrite(QueueHandle_t, const void*);
 UBaseType_t uxQueueMessagesWaiting(QueueHandle_t);
 typedef int esp_err_t;
 #define ESP_OK 0

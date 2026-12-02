@@ -6,6 +6,7 @@ Run from the brain/ folder:
     python -m sesame_brain --listen              # hands-free: "Sesame, do a dance!"
     python -m sesame_brain --internet --city Lyon
     python -m sesame_brain --dry-run             # no robot needed
+    python -m sesame_brain --install-clips       # save voice clips on the robot, for when the PC is off
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 
-from . import speech
+from . import clips, speech
 from .internet import Internet
 from .llm import DEFAULT_MODEL, DEFAULT_OLLAMA_URL, Brain, LLMError, Plan
 from .robot import (COMMANDS, EMOTIONS, MOVE_NAME_RE, WALK_COMMANDS, DryRunRobot,
@@ -42,6 +43,11 @@ HELP = """Type a sentence and Sesame will answer and move. Commands:
   /forget <move>      delete a learned move from the robot
   /internet on|off    allow Wikipedia and weather lookups
   /volume <0-100>     the robot speaker's volume
+  /sound <name>       a robot noise or saved clip, e.g. /sound giggle
+  /clips              what the robot can say without the PC
+  /clips install      record a starter set of phrases and jokes onto the robot
+  /clip <name> <text> record your own, e.g. /clip wave Hello Emma!
+  /clip delete <name> delete a saved clip
   /stop               stop moving (and talking)
   /status             show the robot's status
   /reset              forget the conversation
@@ -70,6 +76,9 @@ def parse_args(argv=None):
     g.add_argument("--voice", default=os.environ.get("SESAME_VOICE"),
                    help="Windows voice name to use (see --list-voices)")
     g.add_argument("--list-voices", action="store_true", help="list installed Windows voices and exit")
+    g.add_argument("--install-clips", action="store_true",
+                   help="save the starter voice clips on the robot (it can then talk a little "
+                        "without the PC) and exit")
 
     g = p.add_argument_group("listening (microphone, needs requirements-voice.txt)")
     g.add_argument("--talk", action="store_true", default=_env_flag("SESAME_TALK"),
@@ -428,6 +437,23 @@ class Session:
                 if self.listener:
                     break  # the keyboard thread already ended
 
+    def clips_command(self, rest) -> None:
+        try:
+            info = self.robot.sounds()
+        except RobotError as e:
+            print(f"! {e}" + (" (the robot needs firmware 2.2)" if e.code == 404 else ""))
+            return
+        if rest and rest[0].lower() == "install":
+            print("Recording phrases on this PC and saving them on the robot...")
+            try:
+                saved, skipped = clips.install(self.robot, voice=self.args.voice)
+            except RobotError as e:
+                print(f"! {e}")
+                return
+            print(f"Saved {len(saved)} clips" + (f", skipped {len(skipped)}." if skipped else "."))
+            info = self.safe(self.robot.sounds) or info
+        print(clips.describe(info))
+
     def handle_slash(self, line: str) -> bool:
         """Returns False when the user wants to quit."""
         parts = line[1:].split()
@@ -494,6 +520,29 @@ class Session:
                 self.out.speak("Is this loud enough?")
             else:
                 print("Usage: /volume 0-100")
+        elif cmd == "sound" and rest:
+            try:
+                self.robot.play_sound(rest[0].lower())
+            except RobotError as e:
+                print(f"! {e}")
+        elif cmd == "clips":
+            self.clips_command(rest)
+        elif cmd == "clip" and len(rest) >= 2 and rest[0].lower() == "delete":
+            try:
+                self.robot.delete_clip(rest[1].lower())
+                print(f"Deleted the clip '{rest[1].lower()}'.")
+            except RobotError as e:
+                print(f"! {e}")
+        elif cmd == "clip" and len(rest) >= 2:
+            try:
+                r = clips.save_phrase(self.robot, rest[0], " ".join(rest[1:]), self.args.voice)
+                print(f"Saved '{rest[0].lower()}' on the robot ({r.get('seconds', '?')} s).")
+                self.safe(self.robot.play_sound, rest[0].lower())
+            except RobotError as e:
+                print(f"! {e}")
+        elif cmd == "clip":
+            print("Usage: /clip <name> <words to say>  (name it after a move, e.g. wave, to hear it "
+                  "during that move)")
         elif cmd == "stop":
             self.safe(self.robot.command, "stop")
         elif cmd == "status":
@@ -506,6 +555,20 @@ class Session:
         else:
             print(HELP)
         return True
+
+
+def install_clips(args, robot) -> int:
+    if not args.dry_run and not isinstance(robot, Robot):
+        return 1  # robot not found: connect_robot already said why
+    print("Recording phrases on this PC and saving them on the robot...")
+    try:
+        saved, skipped = clips.install(robot, voice=args.voice)
+        print(f"Saved {len(saved)} clips" + (f", skipped {len(skipped)}." if skipped else "."))
+        print(clips.describe(robot.sounds()))
+    except RobotError as e:
+        print(f"! {e}" + (" (the robot needs firmware 2.2)" if e.code == 404 else ""))
+        return 1
+    return 0 if saved else 1
 
 
 def main(argv=None) -> int:
@@ -521,6 +584,8 @@ def main(argv=None) -> int:
         return 0
 
     robot = connect_robot(args)
+    if args.install_clips:
+        return install_clips(args, robot)
     camera = not args.no_camera and camera_available()
     brain = Brain(model=args.model, ollama_url=args.ollama,
                   internet=Internet(args.city) if args.internet else None,

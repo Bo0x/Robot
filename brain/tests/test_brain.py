@@ -65,6 +65,11 @@ class FakeRobotHandler(BaseHTTPRequestHandler):
                 status["audio"] = {"speaker": True, "playing": st.get("playing", False),
                                    "volume": 60, "port": st["audio_port"]}
             self._send(200, status)
+        elif self.path == "/api/sounds" and not st["legacy"]:
+            clips = st.setdefault("clips", {})
+            self._send(200, {"speaker": bool(st.get("audio_port")), "effects": ["hello", "happy", "boot"],
+                             "clips": [{"name": n, "bytes": len(d)} for n, d in clips.items()],
+                             "storage": {"used": 50_000 + sum(map(len, clips.values())), "total": 1_400_000}})
         elif self.path == "/api/moves" and not st["legacy"]:
             self._send(200, {"builtin": list(robot.POSE_COMMANDS), "custom": list(st["custom"]),
                              "descriptions": {k: v.get("description", "") for k, v in st["custom"].items()}})
@@ -73,9 +78,12 @@ class FakeRobotHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         st = self.server.state
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
-        st["posts"].append((self.path, body))
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         path = self.path.split("?")[0]
+        if path == "/api/sounds/upload" and not st["legacy"]:
+            return self.upload(st, raw)
+        body = json.loads(raw.decode())
+        st["posts"].append((self.path, body))
         if path == "/api/command":
             cmd = body.get("command")
             if "face" in body:
@@ -106,11 +114,38 @@ class FakeRobotHandler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "too many custom moves (max 16)"})
             st["custom"][body["name"]] = body
             return self._send(200, {"status": "ok", "name": body["name"], "saved": True})
+        if path == "/api/audio/tone":
+            return self._send(200, {"status": "ok"})
+        if path == "/api/sound":
+            if body.get("name") not in ("hello", "happy") and body.get("name") not in st.get("clips", {}):
+                return self._send(404, {"error": "no sound with that name"})
+            st.setdefault("sounds_played", []).append(body["name"])
+            return self._send(200, {"status": "ok"})
+        if path == "/api/sounds/delete":
+            if st.setdefault("clips", {}).pop(body.get("name"), None) is None:
+                return self._send(404, {"error": "no clip with that name"})
+            return self._send(200, {"status": "ok"})
         if path == "/api/moves/delete":
             if st["custom"].pop(body.get("name"), None) is None:
                 return self._send(404, {"error": "no custom move with that name"})
             return self._send(200, {"status": "ok"})
         self._send(404, {"error": "Not found"})
+
+
+    def upload(self, st, raw):
+        """A form upload, like the ESP32 WebServer receives it."""
+        name = self.path.split("name=", 1)[1]
+        boundary = self.headers["Content-Type"].split("boundary=", 1)[1].encode()
+        part = raw.split(b"--" + boundary)[1]
+        headers, data = part.split(b"\r\n\r\n", 1)
+        data = data[:-2]  # the CRLF before the closing boundary
+        if b'name="file"' not in headers or not data.startswith(b"RIFF"):
+            return self._send(400, {"error": "not a playable WAV"})
+        if len(data) > 512 * 1024:
+            return self._send(400, {"error": "clip too big (max 512 KB)"})
+        st.setdefault("clips", {})[name] = data
+        return self._send(200, {"status": "ok", "name": name, "bytes": len(data),
+                                "seconds": round(robot.wav_seconds(data), 1)})
 
 
 class FakeServer:
@@ -1060,6 +1095,171 @@ class RobotSpeakerTest(FakeRobotFixture):
         self.audio.close()
         with self.assertRaises(RobotError):
             self.robot.play_wav(make_wav(0.1))
+
+
+class RobotClipsHttpTest(FakeRobotFixture):
+    """Clips and noises kept on the robot, through the HTTP API."""
+
+    def test_upload_list_play_delete(self):
+        data = make_wav(0.5, rate=11025)
+        r = self.robot.upload_clip("wave", data)
+        self.assertEqual((r["name"], r["seconds"]), ("wave", 0.5))
+        self.assertEqual(self.state["clips"]["wave"], data)  # arrived byte for byte
+        info = self.robot.sounds()
+        self.assertEqual(info["clips"], [{"name": "wave", "bytes": len(data)}])
+        self.robot.play_sound("wave")
+        self.robot.play_sound("happy")
+        self.assertEqual(self.state["sounds_played"], ["wave", "happy"])
+        with self.assertRaises(RobotError) as e:
+            self.robot.play_sound("nope")
+        self.assertEqual(e.exception.code, 404)
+        self.robot.delete_clip("wave")
+        self.assertEqual(self.state["clips"], {})
+
+    def test_bad_names_are_refused_here(self):
+        with self.assertRaises(RobotError):
+            self.robot.upload_clip("../evil", make_wav(0.1))
+        self.assertNotIn("clips", self.state)
+
+    def test_tone_with_slides(self):
+        self.robot.tone([(440, 100), (440, 300, 1760)])
+        self.assertEqual(self.state["posts"][-1], ("/api/audio/tone", {"notes": [[440, 100], [440, 300, 1760]]}))
+
+
+class RobotClipsHttpLegacyTest(FakeRobotFixture):
+    legacy = True
+
+    def test_old_firmware(self):
+        with self.assertRaises(RobotError) as e:
+            self.robot.sounds()
+        self.assertEqual(e.exception.code, 404)
+
+
+def make_voice_wav(seconds: float, rate: int = 22050, channels: int = 1, lead: float = 0.3,
+                   level: int = 6000) -> bytes:
+    """A 'voice' (a 300 Hz tone) with silence before and after."""
+    import struct
+    frames = []
+    quiet = [0] * int(lead * rate)
+    tone = [int(level * math.sin(2 * math.pi * 300 * i / rate)) for i in range(int(seconds * rate))]
+    for v in quiet + tone + quiet:
+        frames.append(struct.pack("<" + "h" * channels, *([v] * channels)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(frames))
+    return buf.getvalue()
+
+
+class ClipConversionTest(unittest.TestCase):
+    def read(self, data):
+        with wave.open(io.BytesIO(data)) as w:
+            import array
+            pcm = array.array("h")
+            pcm.frombytes(w.readframes(w.getnframes()))
+            return w.getnchannels(), w.getframerate(), pcm
+
+    def test_small_mono_trimmed_and_louder(self):
+        clip = speech.to_clip(make_voice_wav(1.0, channels=2))
+        channels, rate, pcm = self.read(clip)
+        self.assertEqual((channels, rate), (1, speech.CLIP_RATE))
+        # 0.3 s of silence on each side trimmed to 40 ms.
+        self.assertAlmostEqual(len(pcm) / rate, 1.08, delta=0.02)
+        self.assertGreater(max(pcm), 20000)  # 6000 was too quiet for a small speaker
+        self.assertLess(abs(pcm[0]), 50)     # faded in: no click
+        self.assertLess(len(clip), len(make_voice_wav(1.0, channels=2)) / 4)
+
+    def test_limits(self):
+        self.assertIsNone(speech.to_clip(None))
+        self.assertIsNone(speech.to_clip(b"junk"))
+        self.assertIsNone(speech.to_clip(make_voice_wav(0.5, level=100)))  # only silence
+        _, rate, pcm = self.read(speech.to_clip(make_voice_wav(20.0, lead=0), max_seconds=3))
+        self.assertAlmostEqual(len(pcm) / rate, 3.0, delta=0.01)
+        quiet_boost = max(self.read(speech.to_clip(make_voice_wav(0.5, level=1000)))[2])
+        self.assertLessEqual(quiet_boost, 4100)  # at most 4x louder (no blasting hiss)
+
+    def test_silence(self):
+        self.assertAlmostEqual(robot.wav_seconds(speech.silence(500)), 0.5, places=2)
+
+
+class ClipInstallTest(unittest.TestCase):
+    def setUp(self):
+        self.bot = DryRunRobot()
+        self.bot.speaker = True
+        self.logs = []
+
+    def fake_render(self, clip, voice=None):
+        return b"x" * 20_000
+
+    def test_install_starter_set(self):
+        from sesame_brain import clips
+        saved, skipped = clips.install(self.bot, voice="v", log=self.logs.append, render=self.fake_render)
+        self.assertEqual(saved, [c.name for c in clips.STARTER_CLIPS])
+        self.assertEqual(skipped, [])
+        self.assertEqual(set(self.bot.clips), set(saved))
+        # Every clip a move can trigger is named after a real move.
+        for c in clips.STARTER_CLIPS:
+            self.assertRegex(c.name, MOVE_NAME)
+        moves = {c.name for c in clips.STARTER_CLIPS} & set(robot.COMMANDS)
+        self.assertEqual(moves, set(robot.POSE_COMMANDS))
+
+    def test_stops_when_the_robot_is_full(self):
+        from sesame_brain import clips
+        self.bot.storage_total = 40_000 + clips.RESERVE_BYTES + 50_000  # room for 2 clips
+        saved, skipped = clips.install(self.bot, log=self.logs.append, render=self.fake_render)
+        self.assertEqual(saved, ["boot", "wave"])  # most important first
+        self.assertEqual(len(skipped), len(clips.STARTER_CLIPS) - 2)
+        # Installing again replaces them in their own space.
+        saved2, _ = clips.install(self.bot, log=self.logs.append, render=self.fake_render)
+        self.assertEqual(saved2, ["boot", "wave"])
+
+    def test_storage_full_on_the_robot(self):
+        from sesame_brain import clips
+        with mock.patch.object(self.bot, "upload_clip",
+                               side_effect=RobotError("robot answered 507: storage full", 507)):
+            saved, skipped = clips.install(self.bot, log=self.logs.append, render=self.fake_render)
+        self.assertEqual(saved, [])
+        self.assertEqual(len(skipped), len(clips.STARTER_CLIPS))
+
+    def test_no_voice_on_this_pc(self):
+        from sesame_brain import clips
+        saved, skipped = clips.install(self.bot, log=self.logs.append, render=lambda c, v=None: None)
+        self.assertEqual(saved, [])
+        self.assertIn("Could not record", self.logs[0])
+
+    def test_jokes_have_a_pause(self):
+        from sesame_brain import clips
+        with mock.patch.object(speech, "render_speech", side_effect=lambda t, v=None: make_voice_wav(1.0)):
+            data = clips.render_clip(clips.Clip("joke9", "Why?", punchline="Because!"))
+        self.assertAlmostEqual(robot.wav_seconds(data), 1.08 + 1.2 + 1.08, delta=0.05)
+
+    def test_slash_commands(self):
+        session = Session(parse_args(["--dry-run"]), self.bot, FakeBrain())
+        with mock.patch.object(speech, "render_speech", side_effect=lambda t, v=None: make_voice_wav(0.5)), \
+             redirect_stdout(io.StringIO()) as out:
+            session.handle_slash("/clip Wave Hello Emma!")
+            session.handle_slash("/clip bad/name hi")
+            session.handle_slash("/sound giggle")
+            session.handle_slash("/clips")
+            session.handle_slash("/clip delete wave")
+        self.assertIn(("upload_clip", "wave", mock.ANY), self.bot.log)
+        self.assertIn(("play_sound", "wave"), self.bot.log)   # plays it back once saved
+        self.assertIn(("play_sound", "giggle"), self.bot.log)
+        self.assertIn(("delete_clip", "wave"), self.bot.log)
+        self.assertIn("Clips on the robot: wave", out.getvalue())
+        self.assertIn("clip names are", out.getvalue())
+
+    def test_install_clips_option(self):
+        from sesame_brain.__main__ import main
+        with mock.patch.object(speech, "render_speech", side_effect=lambda t, v=None: make_voice_wav(0.3)), \
+             mock.patch.object(speech, "render_laugh", side_effect=lambda v=None: make_voice_wav(0.3)), \
+             mock.patch("sesame_brain.__main__.DryRunRobot", return_value=self.bot), \
+             redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["--dry-run", "--install-clips"]), 0)
+        self.assertIn("Saved 22 clips", out.getvalue())
+        self.assertEqual(len(self.bot.clips), 22)
 
 
 class RenderTest(unittest.TestCase):
