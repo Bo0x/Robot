@@ -1,3 +1,20 @@
+// Sesame Robot firmware 2.0
+//
+// What's new compared to 1.x:
+//   - Non-blocking motion: moves never freeze the web server, Stop works at any
+//     time, and commands switch instantly.
+//   - Tricks are data (movement-sequences.h); new moves can be uploaded as JSON
+//     and saved on the robot (POST /api/moves) - no reflashing.
+//   - Steerable walking: any mix of speed and turn (POST /api/walk), with an
+//     optional duration so the robot stops by itself.
+//   - Direct joint control with safety limits (POST /api/joints), used by "copy me".
+//   - Settings and servo calibration are saved on the robot.
+//   - Optional: battery monitoring, firmware updates over Wi-Fi, remembered Wi-Fi.
+//   - Safer: unique Wi-Fi password per robot, all inputs validated.
+//
+// Libraries (Arduino Library Manager): ESP32Servo, Adafruit GFX, Adafruit SSD1306.
+// Everything else comes with the ESP32 board package.
+
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -6,55 +23,76 @@
 #include <ESP32Servo.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <ArduinoOTA.h>
+#include <vector>
+#include "board-config.h"
 #include "face-bitmaps.h"
+#include "motion.h"
 #include "movement-sequences.h"
 #include "captive-portal.h"
 
-// --- Access Point Configuration ---
-// This is the network the Robot will create
-#define AP_SSID  "Sesame-Controller"
-#define AP_PASS  "12345678" // Must be at least 8 characters
+#define FIRMWARE_VERSION "2.0"
 
-// --- Station Mode Configuration (Optional) ---
-// Set these to connect to your home/office WiFi network
-// Leave NETWORK_SSID empty to disable station mode
-#define NETWORK_SSID ""  // Your WiFi network name
-#define NETWORK_PASS ""  // Your WiFi password
-#define ENABLE_NETWORK_MODE false  // Set to true to enable network connection attempts
+// --- Access Point Configuration ---
+// The network the robot creates. Leave AP_PASS empty to give this robot its own
+// random password, created on first boot, saved, and shown on the robot's screen.
+// Or set your own (at least 8 characters).
+#define AP_SSID  "Sesame-Controller"
+#define AP_PASS  ""
+
+// --- Home Wi-Fi (optional) ---
+// Fill these in to join your home network at boot, or use Settings > Wi-Fi in
+// the robot's web page and tick "Remember this network".
+#define NETWORK_SSID ""
+#define NETWORK_PASS ""
+#define ENABLE_NETWORK_MODE false  // set to true to use NETWORK_SSID / NETWORK_PASS
+
+// --- Firmware updates over Wi-Fi ---
+// When true, the robot shows up as a network port in Arduino IDE
+// (Tools > Port). The upload password is the robot's Wi-Fi password.
+#define ENABLE_OTA true
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
 #define OLED_I2C_ADDR 0x3C
 
-// I2C Pins for Distro Board V2 / V3
-//#define I2C_SDA 8
-//#define I2C_SCL 9
+static const uint8_t MAX_CUSTOM_MOVES = 16;
+static const unsigned long FACE_HOLD_MS = 8000;  // face-only API commands, then back to idle
 
-// I2C Pins for Distro Board V1
-//#define I2C_SDA 21
-//#define I2C_SCL 22
-
-// I2C Pins for S2 Mini Board
-#define I2C_SDA 33
-#define I2C_SCL 35
-
-
-// DNS Server for Captive Portal
 DNSServer dnsServer;
 const byte DNS_PORT = 53;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+bool displayOk = false;
 WebServer server(80);
+Preferences prefs;
+MotionController motion;
 
-// Global state for animations
+// --- Settings (saved on the robot) ---
+struct Settings {
+  uint16_t frameDelay = 100;       // pause between walking steps (ms)
+  uint16_t motorCurrentDelay = 20; // gap between servo movements (ms)
+  uint8_t motorSpeed = 0;          // 0 = fast (original), 1 = medium, 2 = slow
+  uint8_t faceFps = 8;
+  bool relaxAtRest = true;         // let the servos go limp after "rest"
+  int8_t subtrim[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+Settings settings;
+static const char* const SPEED_NAMES[] = {"fast", "medium", "slow"};
+static const float SPEED_DPS[] = {0, 450, 180};
+
+// Kept for moves written the old way (legacy-moves.h): name of what's running.
 String currentCommand = "";
+
+// --- Faces ---
 String currentFaceName = "default";
 const unsigned char* const* currentFaceFrames = nullptr;
 uint8_t currentFaceFrameCount = 0;
 uint8_t currentFaceFrameIndex = 0;
 unsigned long lastFaceFrameMs = 0;
-int faceFps = 8;
 FaceAnimMode currentFaceMode = FACE_ANIM_LOOP;
 int8_t faceFrameDirection = 1;
 bool faceAnimFinished = false;
@@ -63,8 +101,12 @@ bool idleActive = false;
 bool idleBlinkActive = false;
 unsigned long nextIdleBlinkMs = 0;
 uint8_t idleBlinkRepeatsLeft = 0;
+unsigned long faceHoldUntil = 0;
+String faceBeforeHold = "";
+FaceAnimMode modeBeforeHold = FACE_ANIM_LOOP;
+bool idleBeforeHold = false;
 
-// WiFi Info Scrolling
+// --- WiFi info scrolling ---
 unsigned long lastInputTime = 0;
 bool firstInputReceived = false;
 bool showingWifiInfo = false;
@@ -72,18 +114,21 @@ int wifiScrollPos = 0;
 unsigned long lastWifiScrollMs = 0;
 String wifiInfoText = "";
 
-// Network Mode
+// --- Network ---
+String apPassword = "";
 bool networkConnected = false;
 IPAddress networkIP;
 String deviceHostname = "sesame-robot";
 bool mdnsOk = false;
+bool otaStarted = false;
 
-// Runtime WiFi provisioning (web UI) — the connect attempt runs as a state
+// Runtime WiFi provisioning (web UI) - the connect attempt runs as a state
 // machine driven from loop() so HTTP handlers never block the captive portal.
 enum WifiSetupState { WIFI_SETUP_IDLE, WIFI_SETUP_QUEUED, WIFI_SETUP_CONNECTING };
 WifiSetupState wifiSetupState = WIFI_SETUP_IDLE;
 String wifiSetupSsid = "";
 String wifiSetupPass = "";
+bool wifiSetupRemember = false;
 String wifiSetupError = "";          // result of the last finished attempt ("" = none/success)
 unsigned long wifiSetupQueuedMs = 0;
 unsigned long wifiSetupStartMs = 0;
@@ -91,32 +136,35 @@ bool wifiRestoreApOnly = false;      // drop the station iface again after an AP
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
 const uint32_t WIFI_SETUP_START_DELAY_MS = 300;  // let the HTTP response flush before the AP channel may hop
 
-// Servo Pins for Distro Board
-// ======================================================================
-// Pin numbers are coorisponding to the ESP32 GPIO pins and may differ based on which board you use.
-// If you are using a different board, please adjust the servoPins array accordingly.
-// ======================================================================
+// --- Servos ---
 Servo servos[8];
-// Sesame Distro Board V3 Pinout [NEW]
-//const int servoPins[8] = {4, 5, 6, 7, 10, 11, 12, 13};
+bool servoAttached[8] = {false, false, false, false, false, false, false, false};
 
-// Sesame Distro Board V2 Pinout (Legacy)
-//const int servoPins[8] = {4, 5, 6, 7, 15, 16, 17, 18};
+// --- Custom moves (uploaded as JSON, saved in flash) ---
+std::vector<CustomMove> customMoves;
+bool fsOk = false;
 
-// Sesame Distro Board V1 Pinout (Legacy)
-//const int servoPins[8] = {15, 2, 23, 19, 4, 16, 17, 18};
+// --- Battery ---
+float batteryVolts = 0;  // 0 = not measured / running on USB
+bool batteryLow = false;
+bool batteryCritical = false;
 
-// Lolin S2 Mini Pinout
-const int servoPins[8] = {1, 2, 4, 6, 8, 10, 13, 14};
+// --- Legacy (blocking) moves ---
+bool legacyRunning = false;
+bool legacyAbort = false;
+int pendingLegacy = -1;
+String legacyName = "";
+String queuedAfterLegacy = "";
 
-// Subtrim values for each servo (offset in degrees)
-int8_t servoSubtrim[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-
-// Animation constants
-int frameDelay = 100;
-int walkCycles = 10;
-int motorCurrentDelay = 20; // ms delay between motor movements to prevent over-current
+// Helpers available to legacy-moves.h
+void setServoAngle(uint8_t channel, int angle);
+void delayWithFace(unsigned long ms);
+void setFace(const String& faceName);
+void setFaceWithMode(const String& faceName, FaceAnimMode mode);
+void runStandPose(int face);
+bool pressingCheck(String cmd, int ms);
+void enterIdle();
+#include "legacy-moves.h"
 
 struct FaceEntry {
   const char* name;
@@ -150,71 +198,31 @@ struct FaceFpsEntry {
 };
 
 const FaceFpsEntry faceFpsEntries[] = {
-  { "walk", 1 },
-  { "rest", 1 },
-  { "swim", 1 },
-  { "dance", 1 },
-  { "wave", 1 },
-  { "point", 5 },
-  { "stand", 1 },
-  { "cute", 1 },
-  { "pushup", 1 },
-  { "freaky", 1 },
-  { "bow", 1 },
-  { "worm", 1 },
-  { "shake", 1 },
-  { "shrug", 1 },
-  { "dead", 2 },
-  { "crab", 1 },
-  { "idle", 1 },
-  { "idle_blink", 7 },
-  { "default", 1 },
-  // Conversational faces (manually controlled by Python - no auto-animation)
-  { "happy", 1 },
-  { "talk_happy", 1 },
-  { "sad", 1 },
-  { "talk_sad", 1 },
-  { "angry", 1 },
-  { "talk_angry", 1 },
-  { "surprised", 1 },
-  { "talk_surprised", 1 },
-  { "sleepy", 1 },
-  { "talk_sleepy", 1 },
-  { "love", 1 },
-  { "talk_love", 1 },
-  { "excited", 1 },
-  { "talk_excited", 1 },
-  { "confused", 1 },
-  { "talk_confused", 1 },
-  { "thinking", 1 },
-  { "talk_thinking", 1 },
+  { "walk", 1 }, { "rest", 1 }, { "swim", 1 }, { "dance", 1 }, { "wave", 1 },
+  { "point", 5 }, { "stand", 1 }, { "cute", 1 }, { "pushup", 1 }, { "freaky", 1 },
+  { "bow", 1 }, { "worm", 1 }, { "shake", 1 }, { "shrug", 1 }, { "dead", 2 },
+  { "crab", 1 }, { "idle", 1 }, { "idle_blink", 7 }, { "default", 1 },
+  // Conversational faces (set by the API - no auto-animation)
+  { "happy", 1 }, { "talk_happy", 1 }, { "sad", 1 }, { "talk_sad", 1 },
+  { "angry", 1 }, { "talk_angry", 1 }, { "surprised", 1 }, { "talk_surprised", 1 },
+  { "sleepy", 1 }, { "talk_sleepy", 1 }, { "love", 1 }, { "talk_love", 1 },
+  { "excited", 1 }, { "talk_excited", 1 }, { "confused", 1 }, { "talk_confused", 1 },
+  { "thinking", 1 }, { "talk_thinking", 1 },
 };
 
-
 // Prototypes
-void setServoAngle(uint8_t channel, int angle);
+enum CmdResult { CMD_OK, CMD_UNKNOWN, CMD_LOW_BATTERY };
+CmdResult runCommand(const String& cmd);
 void updateFaceBitmap(const unsigned char* bitmap);
-void setFace(const String& faceName);
 void setFaceMode(FaceAnimMode mode);
-void setFaceWithMode(const String& faceName, FaceAnimMode mode);
 void updateAnimatedFace();
-void delayWithFace(unsigned long ms);
-void enterIdle();
 void exitIdle();
 void updateIdleBlink();
 int getFaceFpsForName(const String& faceName);
-bool pressingCheck(String cmd, int ms);
-void handleGetSettings();
-void handleSetSettings();
-void handleGetStatus();
-void handleApiCommand();
+bool faceExists(const char* name);
 void updateWifiInfoScroll();
 void recordInput();
-bool connectToWifi(const String& ssid, const String& pass, uint32_t timeoutMs = 10000);
-void handleWifiScan();
-void handleWifiConnect();
-void handleWifiStatus();
-void handleNotFound();
+bool connectToWifi(const String& ssid, const String& pass, uint32_t timeoutMs);
 String jsonEscape(const String& s);
 bool startMdns();
 void announceNetwork(const String& ssid);
@@ -222,172 +230,589 @@ void setApOnlyInfoText();
 void showWifiInfoNow();
 void updateWifiSetup();
 void finishWifiSetup(const String& err);
+void handleSerial();
+void loadSettings();
+void saveSettings();
+void applySettings();
+void loadCustomMoves();
+String activityName();
+
+// ======================================================================
+// Hardware callbacks for the motion system
+// ======================================================================
+
+void writeServoHw(uint8_t ch, int angle) {
+  if (ch >= 8) return;
+  if (!servoAttached[ch]) {
+    servos[ch].setPeriodHertz(50);
+    servos[ch].attach(SERVO_PINS[ch], 732, 2929);  // 0-180 deg -> approx. 732-2929 us
+    servoAttached[ch] = true;
+  }
+  servos[ch].write(constrain(angle + settings.subtrim[ch], 0, 180));
+}
+
+void relaxServosHw() {
+  for (uint8_t i = 0; i < 8; i++) {
+    if (servoAttached[i]) {
+      servos[i].detach();
+      servoAttached[i] = false;
+    }
+  }
+}
+
+void cbSetFace(const char* name, uint8_t mode) {
+  setFaceWithMode(String(name), (FaceAnimMode)mode);
+}
+
+void cbEnterIdle() {
+  enterIdle();
+}
+
+// ======================================================================
+// Commands
+// ======================================================================
+
+int findCustomMove(const String& name) {
+  for (size_t i = 0; i < customMoves.size(); i++) {
+    if (name == customMoves[i].name.c_str()) return (int)i;
+  }
+  return -1;
+}
+
+int findLegacyMove(const String& name) {
+  for (int i = 0; LEGACY_MOVES[i].name != nullptr; i++) {
+    if (name == LEGACY_MOVES[i].name) return i;
+  }
+  return -1;
+}
+
+bool isWalkCommand(const String& cmd) {
+  return cmd == "forward" || cmd == "backward" || cmd == "left" || cmd == "right";
+}
+
+bool commandExists(const String& cmd) {
+  return cmd == "stop" || isWalkCommand(cmd) || findBuiltinMove(cmd.c_str()) != nullptr ||
+         findCustomMove(cmd) >= 0 || findLegacyMove(cmd) >= 0;
+}
+
+// Moves that are allowed even when the battery is nearly empty.
+bool isLowPowerCommand(const String& cmd) {
+  return cmd == "stop" || cmd == "rest" || cmd == "stand" || cmd == "dead";
+}
+
+String activityName() {
+  if (legacyRunning) return legacyName;
+  return String(motion.activity());
+}
+
+CmdResult runCommand(const String& cmd) {
+  unsigned long now = millis();
+  if (!commandExists(cmd)) return CMD_UNKNOWN;
+  recordInput();
+
+  if (cmd == "stop") {
+    pendingLegacy = -1;
+    if (legacyRunning) {
+      legacyAbort = true;
+      queuedAfterLegacy = "";
+    }
+    motion.stop(now);
+    return CMD_OK;
+  }
+  if (batteryCritical && !isLowPowerCommand(cmd)) return CMD_LOW_BATTERY;
+
+  if (legacyRunning) {  // finish the running legacy move quickly, then do this
+    legacyAbort = true;
+    queuedAfterLegacy = cmd;
+    return CMD_OK;
+  }
+
+  exitIdle();
+  faceHoldUntil = 0;
+
+  if (cmd == "forward") motion.walk(1, 0, 0, now);
+  else if (cmd == "backward") motion.walk(-1, 0, 0, now);
+  else if (cmd == "left") motion.walk(0, 1, 0, now);
+  else if (cmd == "right") motion.walk(0, -1, 0, now);
+  else if (const BuiltinMove* m = findBuiltinMove(cmd.c_str())) {
+    motion.play(m->name, m->steps, m->count, motion.trickSpeedDps, m->flags, now);
+  } else {
+    int c = findCustomMove(cmd);
+    if (c >= 0) {
+      const CustomMove& m = customMoves[c];
+      float speed = m.speedDps > 0 ? m.speedDps : motion.trickSpeedDps;
+      motion.play(m.name.c_str(), m.steps.data(), (uint16_t)m.steps.size(), speed, m.flags, now);
+    } else {
+      motion.halt();
+      pendingLegacy = findLegacyMove(cmd);
+    }
+  }
+  return CMD_OK;
+}
+
+// Custom moves live in a vector that the sequencer reads from: before changing
+// it, make sure none of them is playing.
+void stopCustomMovePlayback() {
+  String act = String(motion.activity());
+  if (findCustomMove(act) >= 0) {
+    motion.halt();
+    motion.play("stand", STAND_STEPS, STAND_STEP_COUNT, 0, 0, millis());
+  }
+}
+
+void sendCmdResult(CmdResult r, bool json) {
+  if (r == CMD_OK) {
+    server.send(200, json ? "application/json" : "text/plain", json ? "{\"status\":\"ok\"}" : "OK");
+  } else if (r == CMD_LOW_BATTERY) {
+    server.send(503, json ? "application/json" : "text/plain",
+                json ? "{\"error\":\"Battery too low - charge me!\"}" : "Battery too low");
+  } else {
+    server.send(400, json ? "application/json" : "text/plain",
+                json ? "{\"error\":\"Unknown command\"}" : "Unknown command");
+  }
+}
+
+// ======================================================================
+// Legacy (blocking) moves - see legacy-moves.h
+// ======================================================================
+
+void legacyService() {
+  server.handleClient();
+  dnsServer.processNextRequest();
+  updateAnimatedFace();
+  motion.engine.update(millis());
+  delay(1);
+}
+
+void setServoAngle(uint8_t channel, int angle) {
+  if (legacyAbort || channel >= 8) return;
+  motion.engine.speedDps = 0;
+  motion.engine.setTarget(channel, angle);
+  while (!legacyAbort && !motion.engine.settled(millis())) legacyService();
+}
+
+void delayWithFace(unsigned long ms) {
+  unsigned long start = millis();
+  while (!legacyAbort && millis() - start < ms) legacyService();
+}
+
+bool pressingCheck(String cmd, int ms) {
+  (void)cmd;
+  delayWithFace(ms > 0 ? (unsigned long)ms : 0);
+  return !legacyAbort;
+}
+
+void runStandPose(int face) {
+  if (face == 1) setFaceWithMode("stand", FACE_ANIM_ONCE);
+  setServoAngle(R1, 135); setServoAngle(R2, 45);
+  setServoAngle(L1, 45);  setServoAngle(L2, 135);
+  setServoAngle(R4, 0);   setServoAngle(R3, 180);
+  setServoAngle(L3, 0);   setServoAngle(L4, 180);
+  if (face == 1) enterIdle();
+}
+
+void runPendingLegacy() {
+  if (pendingLegacy < 0) return;
+  int i = pendingLegacy;
+  pendingLegacy = -1;
+  legacyRunning = true;
+  legacyAbort = false;
+  legacyName = LEGACY_MOVES[i].name;
+  currentCommand = legacyName;
+  LEGACY_MOVES[i].run();
+  legacyRunning = false;
+  legacyName = "";
+  currentCommand = "";
+  bool aborted = legacyAbort;
+  legacyAbort = false;
+  if (queuedAfterLegacy.length() > 0) {
+    String next = queuedAfterLegacy;
+    queuedAfterLegacy = "";
+    runCommand(next);
+  } else if (aborted && !motion.busy()) {
+    motion.play("stand", STAND_STEPS, STAND_STEP_COUNT, 0, 0, millis());
+  }
+}
+
+// ======================================================================
+// Settings (saved in flash with Preferences)
+// ======================================================================
+
+void applySettings() {
+  motion.frameDelay = settings.frameDelay;
+  motion.engine.staggerMs = settings.motorCurrentDelay;
+  motion.trickSpeedDps = SPEED_DPS[settings.motorSpeed];
+  motion.relaxAtRest = settings.relaxAtRest;
+}
+
+void loadSettings() {
+  settings.frameDelay = (uint16_t)constrain(prefs.getInt("fd", 100), 20, 1000);
+  settings.motorCurrentDelay = (uint16_t)constrain(prefs.getInt("mcd", 20), 0, 200);
+  settings.motorSpeed = (uint8_t)constrain(prefs.getInt("spd", 0), 0, 2);
+  settings.faceFps = (uint8_t)constrain(prefs.getInt("fps", 8), 1, 30);
+  settings.relaxAtRest = prefs.getBool("relax", true);
+  int8_t trim[8];
+  if (prefs.getBytesLength("trim") == sizeof(trim) && prefs.getBytes("trim", trim, sizeof(trim)) == sizeof(trim)) {
+    for (int i = 0; i < 8; i++) settings.subtrim[i] = (int8_t)constrain(trim[i], -90, 90);
+  }
+  applySettings();
+}
+
+void saveSettings() {
+  prefs.putInt("fd", settings.frameDelay);
+  prefs.putInt("mcd", settings.motorCurrentDelay);
+  prefs.putInt("spd", settings.motorSpeed);
+  prefs.putInt("fps", settings.faceFps);
+  prefs.putBool("relax", settings.relaxAtRest);
+  prefs.putBytes("trim", settings.subtrim, sizeof(settings.subtrim));
+}
+
+// ======================================================================
+// Custom moves storage (LittleFS)
+// ======================================================================
+
+bool faceExists(const char* name) {
+  for (size_t i = 0; i < sizeof(faceEntries) / sizeof(faceEntries[0]); i++) {
+    if (strcmp(faceEntries[i].name, name) == 0) return faceEntries[i].frames[0] != nullptr;
+  }
+  return false;
+}
+
+bool nameTaken(const char* name) {
+  return isReservedMoveName(name) || findLegacyMove(String(name)) >= 0;
+}
+
+// Parse a move and add or replace it in memory. Returns "" on success.
+String addCustomMove(const String& body) {
+  JsonValue root;
+  std::string err;
+  if (!jsonParse(body.c_str(), body.length(), root, &err)) return String(err.c_str());
+  CustomMove move;
+  if (!parseCustomMove(root, faceExists, nameTaken, move, err)) return String(err.c_str());
+  int existing = findCustomMove(String(move.name.c_str()));
+  if (existing < 0 && customMoves.size() >= MAX_CUSTOM_MOVES) return "too many custom moves (max 16)";
+  stopCustomMovePlayback();
+  if (existing >= 0) customMoves[existing] = move;
+  else customMoves.push_back(move);
+  return "";
+}
+
+String movePath(const String& name) {
+  return "/moves/" + name + ".json";
+}
+
+void loadCustomMoves() {
+  fsOk = LittleFS.begin(true);
+  if (!fsOk) {
+    Serial.println("LittleFS unavailable: custom moves won't be saved.");
+    return;
+  }
+  if (!LittleFS.exists("/moves")) LittleFS.mkdir("/moves");
+  File dir = LittleFS.open("/moves");
+  if (!dir || !dir.isDirectory()) return;
+  File f = dir.openNextFile();
+  while (f) {
+    if (!f.isDirectory()) {
+      String body = f.readString();
+      String err = addCustomMove(body);
+      Serial.print("Custom move ");
+      Serial.print(f.name());
+      Serial.println(err.length() ? (" skipped: " + err) : String(" loaded"));
+    }
+    f = dir.openNextFile();
+  }
+}
+
+// ======================================================================
+// Web handlers
+// ======================================================================
 
 void handleRoot() {
   server.send(200, "text/html", index_html);
 }
 
 void handleCommandWeb() {
-  // We send 200 OK immediately so the web browser doesn't hang waiting for animation to finish
+  // Commands start immediately and never block, so the reply is instant.
   if (server.hasArg("pose")) {
-    currentCommand = server.arg("pose");
-    recordInput();
-    exitIdle();
-    server.send(200, "text/plain", "OK"); 
-  } 
-  else if (server.hasArg("go")) {
-    currentCommand = server.arg("go");
-    recordInput();
-    exitIdle();
-    server.send(200, "text/plain", "OK");
-  } 
-  else if (server.hasArg("stop")) {
-    currentCommand = "";
-    recordInput();
-    server.send(200, "text/plain", "OK");
-  }
-  else if (server.hasArg("motor") && server.hasArg("value")) {
-    int motorNum = server.arg("motor").toInt();
-    int servoIdx = servoNameToIndex(server.arg("motor"));
+    sendCmdResult(runCommand(server.arg("pose")), false);
+  } else if (server.hasArg("go")) {
+    sendCmdResult(runCommand(server.arg("go")), false);
+  } else if (server.hasArg("stop")) {
+    sendCmdResult(runCommand("stop"), false);
+  } else if (server.hasArg("motor") && server.hasArg("value")) {
+    // Manual motor sliders: full range (for calibration), no safety limits.
+    String motorArg = server.arg("motor");
+    int motorNum = motorArg.toInt();
+    int servoIdx = servoIndexFromName(motorArg.c_str());
+    if (servoIdx < 0 && motorNum >= 1 && motorNum <= 8) servoIdx = motorNum - 1;
     int angle = server.arg("value").toInt();
-    if (motorNum >= 1 && motorNum <= 8 && angle >= 0 && angle <= 180) {
-      setServoAngle(motorNum - 1, angle); // Convert 1-based to 0-based index
-      recordInput();
-      server.send(200, "text/plain", "OK");
-    } else if (servoIdx != -1 && angle >= 0 && angle <= 180) {
-      setServoAngle(servoIdx, angle);
-      recordInput();
-      server.send(200, "text/plain", "OK");
-    } else {
+    if (servoIdx < 0 || angle < 0 || angle > 180) {
       server.send(400, "text/plain", "Invalid motor or angle");
+      return;
     }
-  }
-  else {
+    if (legacyRunning) legacyAbort = true;
+    int16_t angles[8] = {KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP};
+    angles[servoIdx] = angle;
+    exitIdle();
+    motion.puppet(angles, 0, false, millis());
+    recordInput();
+    server.send(200, "text/plain", "OK");
+  } else {
     server.send(400, "text/plain", "Bad Args");
   }
 }
 
-void handleGetSettings() {
+String settingsJson() {
   String json = "{";
-  json += "\"frameDelay\":" + String(frameDelay) + ",";
-  json += "\"walkCycles\":" + String(walkCycles) + ",";
-  json += "\"motorCurrentDelay\":" + String(motorCurrentDelay) + ",";
-  json += "\"faceFps\":" + String(faceFps);
-  json += "}";
-  server.send(200, "application/json", json);
+  json += "\"frameDelay\":" + String(settings.frameDelay);
+  json += ",\"motorCurrentDelay\":" + String(settings.motorCurrentDelay);
+  json += ",\"motorSpeed\":\"" + String(SPEED_NAMES[settings.motorSpeed]) + "\"";
+  json += ",\"faceFps\":" + String(settings.faceFps);
+  json += ",\"relaxAtRest\":" + String(settings.relaxAtRest ? "true" : "false");
+  json += ",\"subtrim\":[";
+  for (int i = 0; i < 8; i++) {
+    if (i) json += ",";
+    json += String(settings.subtrim[i]);
+  }
+  json += "]}";
+  return json;
 }
 
+void handleGetSettings() {
+  server.send(200, "application/json", settingsJson());
+}
+
+// Every value is range-checked: a bad value is clamped, never trusted.
 void handleSetSettings() {
-  if (server.hasArg("frameDelay")) frameDelay = server.arg("frameDelay").toInt();
-  if (server.hasArg("walkCycles")) walkCycles = server.arg("walkCycles").toInt();
-  if (server.hasArg("motorCurrentDelay")) motorCurrentDelay = server.arg("motorCurrentDelay").toInt();
-  if (server.hasArg("faceFps")) faceFps = (int)max(1L, server.arg("faceFps").toInt());
-  server.send(200, "text/plain", "OK");
+  if (server.hasArg("frameDelay")) settings.frameDelay = (uint16_t)constrain(server.arg("frameDelay").toInt(), 20, 1000);
+  if (server.hasArg("motorCurrentDelay")) settings.motorCurrentDelay = (uint16_t)constrain(server.arg("motorCurrentDelay").toInt(), 0, 200);
+  if (server.hasArg("faceFps")) settings.faceFps = (uint8_t)constrain(server.arg("faceFps").toInt(), 1, 30);
+  if (server.hasArg("motorSpeed")) {
+    String s = server.arg("motorSpeed");
+    for (uint8_t i = 0; i < 3; i++) {
+      if (s == SPEED_NAMES[i]) settings.motorSpeed = i;
+    }
+  }
+  if (server.hasArg("relaxAtRest")) settings.relaxAtRest = server.arg("relaxAtRest") == "1" || server.arg("relaxAtRest") == "true";
+  for (int i = 0; i < 8; i++) {
+    String key = "trim" + String(i);
+    if (server.hasArg(key)) settings.subtrim[i] = (int8_t)constrain(server.arg(key).toInt(), -90, 90);
+  }
+  applySettings();
+  saveSettings();
+  // Re-apply calibration to servos that are holding a position.
+  for (uint8_t i = 0; i < 8; i++) {
+    if (servoAttached[i]) writeServoHw(i, motion.engine.position(i));
+  }
+  server.send(200, "application/json", settingsJson());
 }
 
-// API endpoint for network clients to get robot status
+// GET /api/status
 void handleGetStatus() {
   String json = "{";
-  json += "\"currentCommand\":\"" + currentCommand + "\",";
-  json += "\"currentFace\":\"" + currentFaceName + "\",";
+  json += "\"currentCommand\":\"" + jsonEscape(activityName()) + "\",";
+  json += "\"busy\":" + String((motion.busy() || legacyRunning) ? "true" : "false") + ",";
+  json += "\"currentFace\":\"" + jsonEscape(currentFaceName) + "\",";
+  json += "\"firmware\":\"" FIRMWARE_VERSION "\",";
   json += "\"networkConnected\":" + String(networkConnected ? "true" : "false") + ",";
   json += "\"apIP\":\"" + WiFi.softAPIP().toString() + "\"";
   if (networkConnected) {
     json += ",\"networkIP\":\"" + networkIP.toString() + "\"";
   }
+  if (BATTERY_ADC_PIN >= 0) {
+    json += ",\"battery\":{\"volts\":" + String(batteryVolts, 2);
+    json += ",\"low\":" + String(batteryLow ? "true" : "false");
+    json += ",\"critical\":" + String(batteryCritical ? "true" : "false") + "}";
+  }
   json += "}";
   server.send(200, "application/json", json);
 }
 
-// API endpoint for network clients to send commands (JSON-based)
-void handleApiCommand() {
+bool readJsonBody(JsonValue& root) {
   if (server.method() != HTTP_POST) {
     server.send(405, "application/json", "{\"error\":\"Method not allowed\"}");
+    return false;
+  }
+  String body = server.arg("plain");
+  std::string err;
+  if (!jsonParse(body.c_str(), body.length(), root, &err) || !root.isObj()) {
+    String msg = err.length() ? String(err.c_str()) : String("expected a JSON object");
+    server.send(400, "application/json", "{\"error\":\"" + jsonEscape(msg) + "\"}");
+    return false;
+  }
+  return true;
+}
+
+void sendError(int code, const String& msg) {
+  server.send(code, "application/json", "{\"error\":\"" + jsonEscape(msg) + "\"}");
+}
+
+// POST /api/command {"command":"dance"} or {"face":"happy"} or both.
+void handleApiCommand() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  const JsonValue* cmd = root.get("command");
+  const JsonValue* face = root.get("face");
+  if (face && (!face->isStr() || !faceExists(face->s.c_str()))) {
+    sendError(400, "Unknown face");
     return;
   }
-  
-  String body = server.arg("plain");
-  
-  Serial.println("API Command received:");
-  Serial.println(body);
-  
-  // Check for face-only command (no movement)
-  int faceOnlyStart = body.indexOf("\"face\":\"");
-  if (faceOnlyStart == -1) {
-    faceOnlyStart = body.indexOf("\"face\": \"");
+  if (cmd && !cmd->isStr()) {
+    sendError(400, "command must be a string");
+    return;
   }
-  
-  // If we have a face but no command field, it's face-only
-  bool faceOnly = (faceOnlyStart > 0 && body.indexOf("\"command\":") == -1 && body.indexOf("\"command\": ") == -1);
-  
-  String command = "";
-  String face = "";
-  
-  // Parse face
-  if (faceOnlyStart > 0) {
-    faceOnlyStart = body.indexOf("\"", faceOnlyStart + 6) + 1;
-    int faceEnd = body.indexOf("\"", faceOnlyStart);
-    if (faceEnd > faceOnlyStart) {
-      face = body.substring(faceOnlyStart, faceEnd);
-      Serial.print("Parsed face: ");
-      Serial.println(face);
-    }
+  if (!cmd && !face) {
+    sendError(400, "Missing command field");
+    return;
   }
-  
-  // Parse command (if not face-only)
-  if (!faceOnly) {
-    int cmdStart = body.indexOf("\"command\":\"");
-    if (cmdStart == -1) {
-      cmdStart = body.indexOf("\"command\": \"");
+  if (!cmd) {  // face only: show it for a while, then back to the previous face
+    if (faceHoldUntil == 0) {
+      faceBeforeHold = currentFaceName;
+      modeBeforeHold = currentFaceMode;
+      idleBeforeHold = idleActive;
     }
-    
-    if (cmdStart == -1) {
-      Serial.println("Error: command field not found");
-      server.send(400, "application/json", "{\"error\":\"Missing command field\"}");
-      return;
-    }
-    
-    cmdStart = body.indexOf("\"", cmdStart + 10) + 1;
-    int cmdEnd = body.indexOf("\"", cmdStart);
-    
-    if (cmdEnd <= cmdStart) {
-      Serial.println("Error: invalid command format");
-      server.send(400, "application/json", "{\"error\":\"Invalid command format\"}");
-      return;
-    }
-    
-    command = body.substring(cmdStart, cmdEnd);
-    Serial.print("Parsed command: ");
-    Serial.println(command);
-  }
-  
-  // Set face if provided
-  if (face.length() > 0) {
-    setFace(face);
-  }
-  
-  // If face-only, just acknowledge
-  if (faceOnly) {
+    exitIdle();
+    setFace(String(face->s.c_str()));
+    faceHoldUntil = millis() + FACE_HOLD_MS;
     recordInput();
     server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Face updated\"}");
     return;
   }
-  
-  // Execute command
-  if (command == "stop") {
-    currentCommand = "";
-    recordInput();
-    server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Command stopped\"}");
-  } else {
-    currentCommand = command;
-    recordInput();
-    exitIdle();
-    server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Command executed\"}");
+  CmdResult r = runCommand(String(cmd->s.c_str()));
+  if (r == CMD_OK && face) setFace(String(face->s.c_str()));
+  sendCmdResult(r, true);
+}
+
+// POST /api/walk {"speed":0.5,"turn":-0.2,"ms":2000}
+// speed -1..1 (backward..forward), turn -1..1 (right..left), ms 0 = until stopped.
+void handleWalk() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  const JsonValue* speed = root.get("speed");
+  const JsonValue* turn = root.get("turn");
+  const JsonValue* ms = root.get("ms");
+  if ((speed && !speed->isNum()) || (turn && !turn->isNum()) || (ms && (!ms->isNum() || ms->n < 0 || ms->n > 60000))) {
+    sendError(400, "speed and turn must be numbers from -1 to 1, ms from 0 to 60000");
+    return;
   }
+  if (batteryCritical) {
+    sendCmdResult(CMD_LOW_BATTERY, true);
+    return;
+  }
+  if (legacyRunning) legacyAbort = true;
+  exitIdle();
+  faceHoldUntil = 0;
+  recordInput();
+  motion.walk(speed ? (float)speed->n : 0, turn ? (float)turn->n : 0, ms ? (uint32_t)ms->n : 0, millis());
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+// POST /api/joints {"R3":120,"L3":60,"speed":300,"face":"happy"}
+// Joints are clamped to safe ranges. speed in degrees/second (0 = instant).
+void handleJoints() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  int16_t angles[8] = {KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP};
+  float speed = motion.puppetSpeedDps;
+  for (size_t k = 0; k < root.keys.size(); k++) {
+    const std::string& key = root.keys[k];
+    const JsonValue& v = root.items[k];
+    int ch = servoIndexFromName(key.c_str());
+    if (ch >= 0 && v.isNum()) {
+      angles[ch] = (int16_t)lround(v.n);
+    } else if (key == "speed" && v.isNum() && v.n >= 0 && v.n <= 1000) {
+      speed = (float)v.n;
+    } else if (key == "face" && v.isStr() && faceExists(v.s.c_str())) {
+      setFace(String(v.s.c_str()));
+    } else {
+      sendError(400, "unknown or invalid field: " + String(key.c_str()));
+      return;
+    }
+  }
+  if (batteryCritical) {
+    sendCmdResult(CMD_LOW_BATTERY, true);
+    return;
+  }
+  if (legacyRunning) legacyAbort = true;
+  exitIdle();
+  recordInput();
+  motion.puppet(angles, speed, true, millis());
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
+}
+
+// GET /api/moves -> lists; POST /api/moves {move JSON} adds or replaces a custom
+// move (saved on the robot unless ?save=0).
+void handleMoves() {
+  if (server.method() == HTTP_GET) {
+    String json = "{\"walk\":[\"forward\",\"backward\",\"left\",\"right\"],\"builtin\":[";
+    for (uint8_t i = 0; i < BUILTIN_MOVE_COUNT; i++) {
+      if (i) json += ",";
+      json += "\"" + String(BUILTIN_MOVES[i].name) + "\"";
+    }
+    json += "],\"custom\":[";
+    for (size_t i = 0; i < customMoves.size(); i++) {
+      if (i) json += ",";
+      json += "\"" + jsonEscape(String(customMoves[i].name.c_str())) + "\"";
+    }
+    json += "],\"legacy\":[";
+    for (int i = 0; LEGACY_MOVES[i].name != nullptr; i++) {
+      if (i) json += ",";
+      json += "\"" + jsonEscape(String(LEGACY_MOVES[i].name)) + "\"";
+    }
+    json += "],\"saved\":" + String(fsOk ? "true" : "false") + "}";
+    server.send(200, "application/json", json);
+    return;
+  }
+  if (server.method() != HTTP_POST) {
+    sendError(405, "Method not allowed");
+    return;
+  }
+  String body = server.arg("plain");
+  if (body.length() > 8192) {
+    sendError(413, "move too large (max 8 KB)");
+    return;
+  }
+  String err = addCustomMove(body);
+  if (err.length()) {
+    sendError(400, err);
+    return;
+  }
+  JsonValue root;
+  jsonParse(body.c_str(), body.length(), root);
+  String name = String(root.get("name")->s.c_str());
+  bool save = !(server.hasArg("save") && server.arg("save") == "0");
+  bool saved = false;
+  if (save && fsOk) {
+    File f = LittleFS.open(movePath(name), "w");
+    if (f) {
+      f.print(body);
+      f.close();
+      saved = true;
+    }
+  }
+  server.send(200, "application/json",
+              "{\"status\":\"ok\",\"name\":\"" + jsonEscape(name) + "\",\"saved\":" + String(saved ? "true" : "false") + "}");
+}
+
+// POST /api/moves/delete {"name":"happy_hop"}
+void handleMoveDelete() {
+  JsonValue root;
+  if (!readJsonBody(root)) return;
+  const JsonValue* name = root.get("name");
+  int idx = name && name->isStr() ? findCustomMove(String(name->s.c_str())) : -1;
+  if (idx < 0) {
+    sendError(404, "no custom move with that name");
+    return;
+  }
+  stopCustomMovePlayback();
+  String n = String(customMoves[idx].name.c_str());
+  customMoves.erase(customMoves.begin() + idx);
+  if (fsOk) LittleFS.remove(movePath(n));
+  server.send(200, "application/json", "{\"status\":\"ok\"}");
 }
 
 // Escape a string for embedding in a JSON string literal. Handles backslash,
-// double-quote, and control characters (SSIDs are arbitrary octets — a nearby
+// double-quote, and control characters (SSIDs are arbitrary octets - a nearby
 // network with a newline in its name must not break the whole response).
 String jsonEscape(const String& s) {
   String out;
@@ -405,12 +830,38 @@ String jsonEscape(const String& s) {
   return out;
 }
 
+// ======================================================================
+// Network
+// ======================================================================
+
+// A random password, created once and kept, unless AP_PASS is set.
+void setupApPassword() {
+  if (strlen(AP_PASS) >= 8) {
+    apPassword = AP_PASS;
+    return;
+  }
+  apPassword = prefs.getString("appass", "");
+  if (apPassword.length() < 8) {
+    const char* alphabet = "abcdefghjkmnpqrstuvwxyz23456789";  // no look-alike characters
+    apPassword = "";
+    for (int i = 0; i < 8; i++) apPassword += alphabet[esp_random() % strlen(alphabet)];
+    prefs.putString("appass", apPassword);
+  }
+}
+
 // Start (or restart, after MDNS.end()) the mDNS responder. Tracks the result
 // in mdnsOk so the API can avoid advertising a .local name that won't resolve.
 bool startMdns() {
   mdnsOk = MDNS.begin(deviceHostname.c_str());
   if (mdnsOk) {
     MDNS.addService("http", "tcp", 80);
+    if (ENABLE_OTA) {  // lets Arduino IDE list the robot as a network port
+      MDNS.addService("arduino", "tcp", 3232);
+      MDNS.addServiceTxt("arduino", "tcp", "board", "esp32");
+      MDNS.addServiceTxt("arduino", "tcp", "tcp_check", "no");
+      MDNS.addServiceTxt("arduino", "tcp", "ssh_upload", "no");
+      MDNS.addServiceTxt("arduino", "tcp", "auth_upload", "yes");
+    }
     Serial.println("mDNS responder started: http://" + deviceHostname + ".local");
   } else {
     Serial.println("Error setting up mDNS responder!");
@@ -431,7 +882,7 @@ void announceNetwork(const String& ssid) {
 
 // OLED scroll text for AP-only operation (no station connection).
 void setApOnlyInfoText() {
-  wifiInfoText = "Connect to WiFi: " + String(AP_SSID) + "  |  Pass: " + String(AP_PASS) +
+  wifiInfoText = "Connect to WiFi: " + String(AP_SSID) + "  |  Pass: " + apPassword +
                  "  |  IP: " + WiFi.softAPIP().toString() + "  |  Captive Portal will auto-open!  |  ";
 }
 
@@ -460,7 +911,7 @@ bool connectToWifi(const String& ssid, const String& pass, uint32_t timeoutMs) {
   while ((millis() - start) < timeoutMs) {
     wl_status_t st = WiFi.status();
     if (st == WL_CONNECTED) break;
-    // Terminal states — waiting longer won't help.
+    // Terminal states - waiting longer won't help.
     if ((millis() - start) > 1000 && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL)) break;
     delay(250);
     Serial.print(".");
@@ -528,6 +979,10 @@ void updateWifiSetup() {
     networkConnected = true;
     networkIP = WiFi.localIP();
     Serial.println("Connected! IP: " + networkIP.toString());
+    if (wifiSetupRemember) {  // only when the user explicitly asked for it
+      prefs.putString("wssid", wifiSetupSsid);
+      prefs.putString("wpass", wifiSetupPass);
+    }
     announceNetwork(wifiSetupSsid);
     showWifiInfoNow();
     finishWifiSetup("");
@@ -551,7 +1006,7 @@ void updateWifiSetup() {
 
 // GET /api/wifi/scan -> {"scanning":true} while the async scan runs, then a
 // JSON array of nearby networks (raw; the UI dedups/sorts). Async keeps the
-// captive portal responsive — the blocking scan stalls loop() for 2-4s.
+// captive portal responsive - the blocking scan stalls loop() for 2-4s.
 void handleWifiScan() {
   int n = WiFi.scanComplete();
   if (n == WIFI_SCAN_RUNNING) {
@@ -591,7 +1046,7 @@ void handleWifiScan() {
   server.send(200, "application/json", json);
 }
 
-// POST /api/wifi/connect (form: ssid, password) -> {"success":true,"pending":true}.
+// POST /api/wifi/connect (form: ssid, password, remember=1) -> {"success":true,"pending":true}.
 // The attempt itself runs from loop() (updateWifiSetup) so this handler never
 // blocks; the UI polls /api/wifi/status for the outcome.
 void handleWifiConnect() {
@@ -600,8 +1055,12 @@ void handleWifiConnect() {
     return;
   }
   String ssid = server.arg("ssid");
-  if (ssid.length() == 0) {
-    server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID required\"}");
+  if (ssid.length() == 0 || ssid.length() > 32) {
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"SSID required (max 32 characters)\"}");
+    return;
+  }
+  if (server.arg("password").length() > 64) {
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"Password too long\"}");
     return;
   }
   if (wifiSetupState != WIFI_SETUP_IDLE) {
@@ -611,11 +1070,23 @@ void handleWifiConnect() {
 
   wifiSetupSsid = ssid;
   wifiSetupPass = server.arg("password");
+  wifiSetupRemember = server.arg("remember") == "1";
   wifiSetupError = "";
   wifiSetupQueuedMs = millis();
   wifiSetupState = WIFI_SETUP_QUEUED;
   wifiRestoreApOnly = false;  // an explicit connect supersedes scan cleanup
   server.send(200, "application/json", "{\"success\":true,\"pending\":true}");
+}
+
+// POST /api/wifi/forget - erase the remembered network (takes effect at next boot).
+void handleWifiForget() {
+  if (server.method() != HTTP_POST) {
+    server.send(405, "application/json", "{\"success\":false,\"error\":\"Method not allowed\"}");
+    return;
+  }
+  prefs.remove("wssid");
+  prefs.remove("wpass");
+  server.send(200, "application/json", "{\"success\":true}");
 }
 
 // GET /api/wifi/status -> station state for the Settings panel, including
@@ -626,6 +1097,10 @@ void handleWifiStatus() {
   json += ",\"connecting\":" + String(wifiSetupState != WIFI_SETUP_IDLE ? "true" : "false");
   if (wifiSetupError.length() > 0) {
     json += ",\"lastError\":\"" + jsonEscape(wifiSetupError) + "\"";
+  }
+  String saved = prefs.getString("wssid", "");
+  if (saved.length() > 0) {
+    json += ",\"saved\":\"" + jsonEscape(saved) + "\"";
   }
   if (connected) {
     json += ",\"ssid\":\"" + jsonEscape(WiFi.SSID()) + "\"";
@@ -648,64 +1123,130 @@ void handleNotFound() {
   handleRoot();
 }
 
+void setupOta() {
+  if (!ENABLE_OTA) return;
+  ArduinoOTA.setHostname(deviceHostname.c_str());
+  ArduinoOTA.setPassword(apPassword.c_str());
+  ArduinoOTA.setMdnsEnabled(false);  // we announce it ourselves in startMdns()
+  ArduinoOTA.onStart([]() {
+    motion.relax();
+    if (displayOk) {
+      display.clearDisplay();
+      display.setCursor(0, 0);
+      display.println(F("Updating firmware..."));
+      display.display();
+    }
+  });
+  ArduinoOTA.begin();
+  otaStarted = true;
+}
+
+// ======================================================================
+// Battery
+// ======================================================================
+
+void updateBattery(unsigned long now) {
+#if BATTERY_ADC_PIN >= 0
+  static unsigned long lastMs = 0;
+  static uint8_t lowCount = 0, critCount = 0;
+  if (now - lastMs < 1000) return;
+  lastMs = now;
+  float v = analogReadMilliVolts(BATTERY_ADC_PIN) / 1000.0f * BATTERY_DIVIDER;
+  if (v < 1.0f) {  // nothing connected: running from USB
+    batteryVolts = 0;
+    batteryLow = batteryCritical = false;
+    lowCount = critCount = 0;
+    return;
+  }
+  batteryVolts = batteryVolts <= 0 ? v : batteryVolts * 0.8f + v * 0.2f;
+  // Servo current makes the voltage dip briefly: require 5 low readings in a row.
+  lowCount = batteryVolts < BATTERY_LOW_V ? (uint8_t)min(lowCount + 1, 10) : 0;
+  critCount = batteryVolts < BATTERY_CUTOFF_V ? (uint8_t)min(critCount + 1, 10) : 0;
+  batteryLow = lowCount >= 5 || (batteryLow && batteryVolts < BATTERY_LOW_V + 0.2f);
+  bool wasCritical = batteryCritical;
+  batteryCritical = critCount >= 5 || (batteryCritical && batteryVolts < BATTERY_CUTOFF_V + 0.3f);
+  if (batteryCritical && !wasCritical) {
+    Serial.println("Battery critical: resting.");
+    runCommand("rest");
+  }
+#else
+  (void)now;
+#endif
+}
+
+// ======================================================================
+// Setup & loop
+// ======================================================================
+
 void setup() {
   Serial.begin(115200);
-  randomSeed(micros());
-  
+  randomSeed(esp_random());
+
+  prefs.begin("sesame", false);
+  loadSettings();
+
   // I2C Init for ESP32
   Wire.begin(I2C_SDA, I2C_SCL);
 
-  // OLED Init
-  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
-    Serial.println(F("SSD1306 allocation failed."));
-    while (1);
+  // OLED Init - the robot keeps working without its screen.
+  displayOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR);
+  if (displayOk) {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println(F("Setting up WiFi..."));
+    display.display();
+  } else {
+    Serial.println(F("SSD1306 not found: continuing without the screen."));
   }
-  
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0,0);
-  display.println(F("Setting up WiFi..."));
-  display.display();
 
   // --- WIFI CONFIGURATION ---
-  // Don't write credentials to NVS flash: runtime WiFi setup is session-only
-  // (see firmware/README.md), and passwords shouldn't persist silently.
+  // Credentials are only stored when the user ticks "Remember this network".
   WiFi.persistent(false);
+  setupApPassword();
 
-  // Try to connect to network first if configured
+  String bootSsid = "", bootPass = "";
   if (ENABLE_NETWORK_MODE && String(NETWORK_SSID).length() > 0) {
-    if (!connectToWifi(NETWORK_SSID, NETWORK_PASS)) {
+    bootSsid = NETWORK_SSID;
+    bootPass = NETWORK_PASS;
+  } else {
+    bootSsid = prefs.getString("wssid", "");
+    bootPass = prefs.getString("wpass", "");
+  }
+  if (bootSsid.length() > 0) {
+    if (!connectToWifi(bootSsid, bootPass, 10000)) {
       Serial.println("Failed to connect to network. Running in AP-only mode.");
-      WiFi.mode(WIFI_AP); // Fall back to AP-only
+      WiFi.mode(WIFI_AP);  // Fall back to AP-only
     }
   } else {
     WiFi.mode(WIFI_AP);
-    Serial.println("Network mode disabled. Running in AP-only mode.");
+    Serial.println("No home network configured. Running in AP-only mode.");
   }
-  
+
   // --- ACCESS POINT CONFIGURATION ---
-  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.softAP(AP_SSID, apPassword.c_str());
   IPAddress myIP = WiFi.softAPIP();
-  
-  Serial.print("AP Created. IP: ");
+  Serial.print("AP Created: " AP_SSID "  password: ");
+  Serial.print(apPassword);
+  Serial.print("  IP: ");
   Serial.println(myIP);
 
   // Build WiFi info text for scrolling + start mDNS responder
   if (networkConnected) {
-    announceNetwork(NETWORK_SSID);
+    announceNetwork(bootSsid);
   } else {
     setApOnlyInfoText();
     startMdns();
   }
+  setupOta();
 
   // Initialize input tracking
   lastInputTime = millis();
   firstInputReceived = false;
   showingWifiInfo = false;
 
-  // Start DNS Server for Captive Portal
-  // This redirects ALL domain requests to the ESP32's IP
+  // Start DNS Server for Captive Portal (redirects every domain to the robot)
   dnsServer.start(DNS_PORT, "*", myIP);
 
   // Web Server Routes
@@ -713,178 +1254,224 @@ void setup() {
   server.on("/cmd", handleCommandWeb);
   server.on("/getSettings", handleGetSettings);
   server.on("/setSettings", handleSetSettings);
-  
-  // API endpoints for network communication
+
+  // JSON API
   server.on("/api/status", handleGetStatus);
   server.on("/api/command", handleApiCommand);
+  server.on("/api/walk", handleWalk);
+  server.on("/api/joints", handleJoints);
+  server.on("/api/moves", handleMoves);
+  server.on("/api/moves/delete", handleMoveDelete);
 
   // WiFi provisioning endpoints (runtime network setup from the web UI)
   server.on("/api/wifi/scan", handleWifiScan);
   server.on("/api/wifi/connect", handleWifiConnect);
+  server.on("/api/wifi/forget", handleWifiForget);
   server.on("/api/wifi/status", handleWifiStatus);
-  
-  // Catch-all route for captive portal
-  // This ensures any URL redirects to the controller page
-  // (except /api/* paths, which get a JSON 404 — see handleNotFound)
+
+  // Catch-all route for captive portal (/api/* paths get a JSON 404)
   server.onNotFound(handleNotFound);
-  
   server.begin();
 
-  // PWM Init
+  // Motion system. Servos are attached the first time a move uses them, so
+  // the robot doesn't twitch at power-on.
   ESP32PWM::allocateTimer(0);
   ESP32PWM::allocateTimer(1);
   ESP32PWM::allocateTimer(2);
   ESP32PWM::allocateTimer(3);
-  
-  for (int i = 0; i < 8; i++) {
-    servos[i].setPeriodHertz(50);
-    // Map 0-180 to approx 732-2929us
-    servos[i].attach(servoPins[i], 732, 2929);
-  }
-  delay(10);
-  
+  MotionCallbacks cb;
+  cb.writeServo = writeServoHw;
+  cb.setFace = cbSetFace;
+  cb.enterIdle = cbEnterIdle;
+  cb.relaxServos = relaxServosHw;
+  motion.begin(cb);
+  applySettings();
+
+  customMoves.reserve(MAX_CUSTOM_MOVES);
+  loadCustomMoves();
+
   // Show rest face on startup without moving motors
   setFace("rest");
-  
-  Serial.println(F("HTTP server & Captive Portal started."));
+
+  Serial.println(F("HTTP server & Captive Portal started. Type 'help' for serial commands."));
 }
 
 void loop() {
-  // Process DNS requests for captive portal
+  unsigned long now = millis();
   dnsServer.processNextRequest();
-  
   server.handleClient();
+  if (otaStarted) ArduinoOTA.handle();
   updateWifiSetup();
+
+  motion.update(now);
+  runPendingLegacy();
+
+  String act = activityName();
+  if (act != currentCommand) currentCommand = act;
+
   updateAnimatedFace();
   updateIdleBlink();
   updateWifiInfoScroll();
+  updateBattery(now);
 
-  if (currentCommand != "") {
-    String cmd = currentCommand;
-    if (cmd == "forward") runWalkPose();
-    else if (cmd == "backward") runWalkBackward();
-    else if (cmd == "left") runTurnLeft();
-    else if (cmd == "right") runTurnRight();
-    else if (cmd == "rest") { runRestPose(); if (currentCommand == "rest") currentCommand = ""; }
-    else if (cmd == "stand") { runStandPose(1); if (currentCommand == "stand") currentCommand = ""; }
-    else if (cmd == "wave") runWavePose();
-    else if (cmd == "dance") runDancePose();
-    else if (cmd == "swim") runSwimPose();
-    else if (cmd == "point") runPointPose();
-    else if (cmd == "pushup") runPushupPose();
-    else if (cmd == "bow") runBowPose();
-    else if (cmd == "cute") runCutePose();
-    else if (cmd == "freaky") runFreakyPose();
-    else if (cmd == "worm") runWormPose();
-    else if (cmd == "shake") runShakePose();
-    else if (cmd == "shrug") runShrugPose();
-    else if (cmd == "dead") runDeadPose();
-    else if (cmd == "crab") runCrabPose();
+  // A face set through the API goes back to the previous face after a while.
+  if (faceHoldUntil != 0 && (long)(now - faceHoldUntil) >= 0) {
+    faceHoldUntil = 0;
+    if (!motion.busy()) {
+      if (idleBeforeHold) enterIdle();
+      else setFaceWithMode(faceBeforeHold, modeBeforeHold);
+    }
   }
-  
-  // Serial CLI for debugging (can be used to diagnose servo position issues and wiring)
-  if (Serial.available()) {
-    static char command_buffer[32];
-    static byte buffer_pos = 0;
+
+  handleSerial();
+}
+
+// ======================================================================
+// Serial console (Arduino IDE Serial Monitor, 115200 baud). Type "help".
+// ======================================================================
+
+void printSerialHelp() {
+  Serial.println(F("Commands:"));
+  Serial.println(F("  rn wf / rn wb / rn tl / rn tr   walk forward/back, turn left/right"));
+  Serial.println(F("  stop                            stop and stand"));
+  Serial.println(F("  run <move>                      e.g. run dance (any built-in or custom move)"));
+  Serial.println(F("  rn rs, rn st, rn wv, rn dn ...  short names for the tricks"));
+  Serial.println(F("  face <name>                     show a face"));
+  Serial.println(F("  <motor 0-7> <angle>             move one servo (no limits)"));
+  Serial.println(F("  all <angle>                     move all servos"));
+  Serial.println(F("  st                              show subtrim (calibration)"));
+  Serial.println(F("  st <motor> <-90..90>            set subtrim"));
+  Serial.println(F("  st save / st reset              save subtrim on the robot / reset to 0"));
+  Serial.println(F("  batt                            battery voltage"));
+  Serial.println(F("  wifi                            Wi-Fi name, password and addresses"));
+}
+
+struct ShortCommand {
+  const char* shortName;
+  const char* command;
+};
+
+static const ShortCommand SHORT_COMMANDS[] = {
+  {"rn wf", "forward"}, {"run walk", "forward"}, {"rn wb", "backward"}, {"rn tl", "left"},
+  {"rn tr", "right"}, {"rn rs", "rest"}, {"run rest", "rest"}, {"rn st", "stand"},
+  {"run stand", "stand"}, {"rn wv", "wave"}, {"rn dn", "dance"}, {"rn sw", "swim"},
+  {"rn pt", "point"}, {"rn pu", "pushup"}, {"rn bw", "bow"}, {"rn ct", "cute"},
+  {"rn fk", "freaky"}, {"rn wm", "worm"}, {"rn sk", "shake"}, {"rn sg", "shrug"},
+  {"rn dd", "dead"}, {"rn cb", "crab"},
+};
+
+void manualServo(int motorNum, int angle) {
+  int16_t angles[8] = {KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP};
+  if (motorNum < 0) {
+    for (int i = 0; i < 8; i++) angles[i] = angle;
+  } else {
+    angles[motorNum] = angle;
+  }
+  motion.puppet(angles, 0, false, millis());
+}
+
+void runSerialCommand(const char* buf) {
+  int motorNum, angle;
+  recordInput();
+  for (size_t i = 0; i < sizeof(SHORT_COMMANDS) / sizeof(SHORT_COMMANDS[0]); i++) {
+    if (strcmp(buf, SHORT_COMMANDS[i].shortName) == 0) {
+      runCommand(SHORT_COMMANDS[i].command);
+      return;
+    }
+  }
+  if (strcmp(buf, "help") == 0 || strcmp(buf, "?") == 0) {
+    printSerialHelp();
+  } else if (strcmp(buf, "stop") == 0) {
+    runCommand("stop");
+  } else if (strncmp(buf, "run ", 4) == 0) {
+    CmdResult r = runCommand(String(buf + 4));
+    if (r == CMD_UNKNOWN) Serial.println("Unknown move. Type help.");
+    else if (r == CMD_LOW_BATTERY) Serial.println("Battery too low.");
+  } else if (strncmp(buf, "face ", 5) == 0 || strncmp(buf, "fc ", 3) == 0) {
+    const char* faceName = (buf[1] == 'c') ? buf + 3 : buf + 5;
+    if (faceExists(faceName)) {
+      exitIdle();
+      setFace(String(faceName));
+      Serial.print("Face set to ");
+      Serial.println(faceName);
+    } else {
+      Serial.println("Unknown face");
+    }
+  } else if (strcmp(buf, "subtrim") == 0 || strcmp(buf, "st") == 0) {
+    Serial.println("Subtrim values:");
+    for (int i = 0; i < 8; i++) {
+      Serial.print("Motor "); Serial.print(i); Serial.print(" ("); Serial.print(SERVO_NAMES[i]); Serial.print("): ");
+      if (settings.subtrim[i] >= 0) Serial.print("+");
+      Serial.println(settings.subtrim[i]);
+    }
+  } else if (strcmp(buf, "subtrim save") == 0 || strcmp(buf, "st save") == 0) {
+    saveSettings();
+    Serial.println("Subtrim saved on the robot.");
+  } else if (strcmp(buf, "subtrim reset") == 0 || strcmp(buf, "st reset") == 0) {
+    for (int i = 0; i < 8; i++) settings.subtrim[i] = 0;
+    Serial.println("All subtrim values reset to 0 (type 'st save' to keep this).");
+  } else if (strncmp(buf, "subtrim ", 8) == 0 || strncmp(buf, "st ", 3) == 0) {
+    const char* params = (buf[1] == 't') ? buf + 3 : buf + 8;
+    int trimMotor, trimValue;
+    if (sscanf(params, "%d %d", &trimMotor, &trimValue) == 2) {
+      if (trimMotor < 0 || trimMotor >= 8) {
+        Serial.println("Invalid motor number (0-7)");
+      } else if (trimValue < -90 || trimValue > 90) {
+        Serial.println("Subtrim value must be between -90 and +90");
+      } else {
+        settings.subtrim[trimMotor] = (int8_t)trimValue;
+        if (servoAttached[trimMotor]) writeServoHw(trimMotor, motion.engine.position(trimMotor));
+        Serial.print("Motor "); Serial.print(trimMotor); Serial.print(" subtrim set to ");
+        if (trimValue >= 0) Serial.print("+");
+        Serial.println(trimValue);
+      }
+    }
+  } else if (strcmp(buf, "batt") == 0) {
+    if (BATTERY_ADC_PIN < 0) Serial.println("Battery monitoring is off (see board-config.h).");
+    else { Serial.print(batteryVolts, 2); Serial.println(" V"); }
+  } else if (strcmp(buf, "wifi") == 0) {
+    Serial.println("Robot Wi-Fi: " AP_SSID "  password: " + apPassword + "  IP: " + WiFi.softAPIP().toString());
+    if (networkConnected) Serial.println("Home network: " + WiFi.SSID() + "  IP: " + networkIP.toString());
+  } else if (strncmp(buf, "all ", 4) == 0) {
+    if (sscanf(buf + 4, "%d", &angle) == 1 && angle >= 0 && angle <= 180) {
+      manualServo(-1, angle);
+      Serial.print("All servos set to "); Serial.println(angle);
+    }
+  } else if (sscanf(buf, "%d %d", &motorNum, &angle) == 2) {
+    if (motorNum >= 0 && motorNum < 8 && angle >= 0 && angle <= 180) {
+      manualServo(motorNum, angle);
+      Serial.print("Servo "); Serial.print(motorNum); Serial.print(" set to "); Serial.println(angle);
+    } else {
+      Serial.println("Motor 0-7, angle 0-180");
+    }
+  } else {
+    Serial.println("Unknown command. Type help.");
+  }
+}
+
+void handleSerial() {
+  static char buf[48];
+  static byte pos = 0;
+  while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
-      if (buffer_pos > 0) {
-        command_buffer[buffer_pos] = '\0';
-        int motorNum, angle;
-        recordInput();
-        if(strcmp(command_buffer, "run walk") == 0 || strcmp(command_buffer, "rn wf") == 0) { currentCommand = "forward"; runWalkPose(); currentCommand = ""; }
-        else if(strcmp(command_buffer, "rn wb") == 0) { currentCommand = "backward"; runWalkBackward(); currentCommand = ""; }
-        else if(strcmp(command_buffer, "rn tl") == 0) { currentCommand = "left"; runTurnLeft(); currentCommand = ""; }
-        else if(strcmp(command_buffer, "rn tr") == 0) { currentCommand = "right"; runTurnRight(); currentCommand = ""; }
-        else if(strcmp(command_buffer, "run rest") == 0 || strcmp(command_buffer, "rn rs") == 0) runRestPose();
-        else if(strcmp(command_buffer, "run stand") == 0 || strcmp(command_buffer, "rn st") == 0) runStandPose(1);
-        else if(strcmp(command_buffer, "rn wv") == 0) { currentCommand = "wave"; runWavePose(); }
-        else if(strcmp(command_buffer, "rn dn") == 0) { currentCommand = "dance"; runDancePose(); }
-        else if(strcmp(command_buffer, "rn sw") == 0) { currentCommand = "swim"; runSwimPose(); }
-        else if(strcmp(command_buffer, "rn pt") == 0) { currentCommand = "point"; runPointPose(); }
-        else if(strcmp(command_buffer, "rn pu") == 0) { currentCommand = "pushup"; runPushupPose(); }
-        else if(strcmp(command_buffer, "rn bw") == 0) { currentCommand = "bow"; runBowPose(); }
-        else if(strcmp(command_buffer, "rn ct") == 0) { currentCommand = "cute"; runCutePose(); }
-        else if(strcmp(command_buffer, "rn fk") == 0) { currentCommand = "freaky"; runFreakyPose(); }
-        else if(strcmp(command_buffer, "rn wm") == 0) { currentCommand = "worm"; runWormPose(); }
-        else if(strcmp(command_buffer, "rn sk") == 0) { currentCommand = "shake"; runShakePose(); }
-        else if(strcmp(command_buffer, "rn sg") == 0) { currentCommand = "shrug"; runShrugPose(); }
-        else if(strcmp(command_buffer, "rn dd") == 0) { currentCommand = "dead"; runDeadPose(); }
-        else if(strcmp(command_buffer, "rn cb") == 0) { currentCommand = "crab"; runCrabPose(); }
-        else if (strncmp(command_buffer, "face ", 5) == 0 || strncmp(command_buffer, "fc ", 3) == 0) {
-          const char* faceName = (command_buffer[1] == 'c') ? command_buffer + 3 : command_buffer + 5;
-          if (strlen(faceName) > 0) {
-            currentCommand = "";
-            setFace(String(faceName));
-            Serial.print("Face set to ");
-            Serial.println(faceName);
-          } else {
-            Serial.println("Usage: face <name>");
-          }
-        }
-        else if (strcmp(command_buffer, "subtrim") == 0 || strcmp(command_buffer, "st") == 0) {
-          Serial.println("Subtrim values:");
-          for (int i = 0; i < 8; i++) {
-            Serial.print("Motor "); Serial.print(i); Serial.print(": ");
-            if (servoSubtrim[i] >= 0) Serial.print("+");
-            Serial.println(servoSubtrim[i]);
-          }
-        }
-        else if (strcmp(command_buffer, "subtrim save") == 0 || strcmp(command_buffer, "st save") == 0) {
-          Serial.println("Copy and paste this into your code:");
-          Serial.print("int8_t servoSubtrim[8] = {");
-          for (int i = 0; i < 8; i++) {
-            Serial.print(servoSubtrim[i]);
-            if (i < 7) Serial.print(", ");
-          }
-          Serial.println("};");
-        }
-        else if (strncmp(command_buffer, "subtrim reset", 13) == 0 || strncmp(command_buffer, "st reset", 8) == 0) {
-          for (int i = 0; i < 8; i++) servoSubtrim[i] = 0;
-          Serial.println("All subtrim values reset to 0");
-        }
-        else if (strncmp(command_buffer, "subtrim ", 8) == 0 || strncmp(command_buffer, "st ", 3) == 0) {
-          const char* params = (command_buffer[1] == 't') ? command_buffer + 3 : command_buffer + 8;
-          int trimMotor, trimValue;
-          if (sscanf(params, "%d %d", &trimMotor, &trimValue) == 2) {
-            if (trimMotor >= 0 && trimMotor < 8) {
-              if (trimValue >= -90 && trimValue <= 90) {
-                servoSubtrim[trimMotor] = trimValue;
-                Serial.print("Motor "); Serial.print(trimMotor); Serial.print(" subtrim set to ");
-                if (trimValue >= 0) Serial.print("+");
-                Serial.println(trimValue);
-              } else {
-                Serial.println("Subtrim value must be between -90 and +90");
-              }
-            } else {
-              Serial.println("Invalid motor number (0-7)");
-            }
-          }
-        }
-        else if (strncmp(command_buffer, "all ", 4) == 0) {
-             if (sscanf(command_buffer + 4, "%d", &angle) == 1) {
-                 for (int i = 0; i < 8; i++) setServoAngle(i, angle);
-                 Serial.print("All servos set to "); Serial.println(angle);
-             }
-        }
-        else if (sscanf(command_buffer, "%d %d", &motorNum, &angle) == 2) {
-             if (motorNum >= 0 && motorNum < 8) {
-                 setServoAngle(motorNum, angle);
-                 Serial.print("Servo "); Serial.print(motorNum); Serial.print(" set to "); Serial.println(angle);
-             } else {
-                 Serial.println("Invalid motor number (0-7)");
-             }
-        }
-        buffer_pos = 0;
+      if (pos > 0) {
+        buf[pos] = '\0';
+        runSerialCommand(buf);
+        pos = 0;
       }
-    } else if (buffer_pos < sizeof(command_buffer) - 1) {
-      command_buffer[buffer_pos++] = c;
+    } else if (pos < sizeof(buf) - 1) {
+      buf[pos++] = c;
     }
   }
 }
 
-// Function to update the robot's face
+// ======================================================================
+// Faces
+// ======================================================================
+
 void updateFaceBitmap(const unsigned char* bitmap) {
+  if (!displayOk) return;
   display.clearDisplay();
   display.drawBitmap(0, 0, bitmap, 128, 64, SSD1306_WHITE);
   display.display();
@@ -950,7 +1537,7 @@ int getFaceFpsForName(const String& faceName) {
       return faceFpsEntries[i].fps;
     }
   }
-  return faceFps;
+  return settings.faceFps;
 }
 
 void updateAnimatedFace() {
@@ -958,7 +1545,7 @@ void updateAnimatedFace() {
   if (currentFaceMode == FACE_ANIM_ONCE && faceAnimFinished) return;
 
   unsigned long now = millis();
-  int fps = max(1, (currentFaceFps > 0 ? currentFaceFps : faceFps));
+  int fps = max(1, (currentFaceFps > 0 ? currentFaceFps : (int)settings.faceFps));
   unsigned long interval = 1000UL / fps;
   if (now - lastFaceFrameMs >= interval) {
     lastFaceFrameMs = now;
@@ -988,24 +1575,12 @@ void updateAnimatedFace() {
         }
       }
     }
-    updateFaceBitmap(currentFaceFrames[currentFaceFrameIndex]);
-  }
-}
-
-void delayWithFace(unsigned long ms) {
-  unsigned long start = millis();
-  while (millis() - start < ms) {
-    updateAnimatedFace();
-    server.handleClient();
-    dnsServer.processNextRequest();
-    delay(5);
+    if (!showingWifiInfo) updateFaceBitmap(currentFaceFrames[currentFaceFrameIndex]);
   }
 }
 
 void scheduleNextIdleBlink(unsigned long minMs, unsigned long maxMs) {
-  unsigned long now = millis();
-  unsigned long interval = (unsigned long)random(minMs, maxMs);
-  nextIdleBlinkMs = now + interval;
+  nextIdleBlinkMs = millis() + (unsigned long)random(minMs, maxMs);
 }
 
 void enterIdle() {
@@ -1025,7 +1600,7 @@ void updateIdleBlink() {
   if (!idleActive) return;
 
   if (!idleBlinkActive) {
-    if (millis() >= nextIdleBlinkMs) {
+    if ((long)(millis() - nextIdleBlinkMs) >= 0) {
       idleBlinkActive = true;
       if (idleBlinkRepeatsLeft == 0 && random(0, 100) < 30) {
         idleBlinkRepeatsLeft = 1; // double blink
@@ -1047,30 +1622,6 @@ void updateIdleBlink() {
   }
 }
 
-// ====== HELPERS ======
-void setServoAngle(uint8_t channel, int angle) { 
-  if (channel < 8) {
-    int adjustedAngle = constrain(angle + servoSubtrim[channel], 0, 180);
-    servos[channel].write(adjustedAngle);
-    delayWithFace(motorCurrentDelay);
-  }
-}
-
-bool pressingCheck(String cmd, int ms) {
-  unsigned long start = millis();
-  while (millis() - start < ms) {
-    server.handleClient();
-    dnsServer.processNextRequest();
-    updateAnimatedFace();
-    if (currentCommand != cmd) {
-      runStandPose(1);
-      return false;
-    }
-    yield();
-  }
-  return true;
-}
-
 void recordInput() {
   lastInputTime = millis();
   if (!firstInputReceived) {
@@ -1080,6 +1631,7 @@ void recordInput() {
 }
 
 void updateWifiInfoScroll() {
+  if (!displayOk) return;
   // Don't show WiFi info if first input has been received
   if (firstInputReceived) {
     if (showingWifiInfo) {
@@ -1091,44 +1643,35 @@ void updateWifiInfoScroll() {
     }
     return;
   }
-  
+
   unsigned long now = millis();
-  
+
   // Check if 30 seconds have passed without input
   if (!showingWifiInfo && (now - lastInputTime >= 30000)) {
     showingWifiInfo = true;
     wifiScrollPos = 0;
     lastWifiScrollMs = now;
   }
-  
+
   if (!showingWifiInfo) return;
-  
+
   // Update scroll every 150ms
   if (now - lastWifiScrollMs >= 150) {
     lastWifiScrollMs = now;
-    
-    // Clear and redraw with current face in background
+
     display.clearDisplay();
-    
-    // Draw the face bitmap in the background
     if (currentFaceFrames != nullptr && currentFaceFrameCount > 0) {
       display.drawBitmap(0, 0, currentFaceFrames[currentFaceFrameIndex], 128, 64, SSD1306_WHITE);
     }
-    
-    // Draw black bar for text background on top row
     display.fillRect(0, 0, 128, 10, SSD1306_BLACK);
-    
-    // Draw scrolling text
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
     display.setTextWrap(false);
     display.setCursor(-wifiScrollPos, 1);
     display.print(wifiInfoText);
     display.setTextWrap(true);
-    
     display.display();
-    
-    // Advance scroll position
+
     wifiScrollPos += 2;
     if (wifiScrollPos >= (int)(wifiInfoText.length() * 6)) {
       wifiScrollPos = 0;

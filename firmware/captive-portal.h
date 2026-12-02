@@ -173,6 +173,29 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
     
     /* Motor Controls */
+    .status-line {
+      font-size: 13px;
+      color: #ccc;
+      margin-top: 12px;
+      min-height: 18px;
+    }
+    .status-line.warn { color: #e74c3c; }
+    .custom-move { display: flex; gap: 6px; }
+    .custom-move .btn-pose { flex: 1; }
+    .btn-delete {
+      background: #444;
+      color: #eee;
+      border: none;
+      border-radius: 8px;
+      padding: 0 10px;
+      cursor: pointer;
+    }
+    .trim-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .trim-grid label { font-size: 12px; margin: 0; }
     .lock-indicator {
       font-size: 11px;
       color: #ff6b6b;
@@ -405,6 +428,12 @@ const char index_html[] PROGMEM = R"rawliteral(
           <button class="btn-pose" onclick="pose('crab')">Crab</button>
         </div>
       </div>
+
+      <!-- Custom moves (uploaded with POST /api/moves, e.g. invented by Sesame Brain) -->
+      <div class="section" id="myMovesSection" style="display:none;">
+        <div class="section-title">My Moves</div>
+        <div class="grid" id="myMoves"></div>
+      </div>
     </div>
 
     <div class="section-column">
@@ -415,6 +444,7 @@ const char index_html[] PROGMEM = R"rawliteral(
         <div style="margin-top: 15px;">
           <div id="gamepadStatus" class="gamepad-status">Gamepad disconnected</div>
         </div>
+        <div id="robotStatus" class="status-line"></div>
       </div>
     </div>
   </div>
@@ -425,22 +455,30 @@ const char index_html[] PROGMEM = R"rawliteral(
       
       <div class="settings-section">
         <h4>Animation Parameters</h4>
-        <label>Frame Delay (ms):</label>
-        <input type="number" id="frameDelay" min="1" max="1000" step="1">
-        <label>Walk Cycles:</label>
-        <input type="number" id="walkCycles" min="1" max="50" step="1">
+        <label>Walking Step Delay (ms, 20-1000):</label>
+        <input type="number" id="frameDelay" min="20" max="1000" step="1">
       </div>
 
       <div class="settings-section">
         <h4>Motor Settings</h4>
-        <label>Motor Current Delay (ms):</label>
-        <input type="number" id="motorCurrentDelay" min="0" max="500" step="1">
-        <label>Motor Speed:</label>
+        <label>Motor Current Delay (ms, 0-200):</label>
+        <input type="number" id="motorCurrentDelay" min="0" max="200" step="1">
+        <label>Trick Speed:</label>
         <select id="motorSpeed">
-          <option value="slow">Slow</option>
-          <option value="medium" selected>Medium</option>
-          <option value="fast">Fast</option>
+          <option value="fast" selected>Fast (original)</option>
+          <option value="medium">Medium (smoother)</option>
+          <option value="slow">Slow (smoothest)</option>
         </select>
+        <label style="margin-top:12px;">
+          <input type="checkbox" id="relaxAtRest" style="width:auto; margin-right:8px;">
+          Relax motors after Rest (saves battery)
+        </label>
+      </div>
+
+      <div class="settings-section">
+        <h4>Calibration (subtrim, degrees)</h4>
+        <div style="font-size:12px; color:#aaa; margin-bottom:8px;">If a leg isn't straight in Stand, nudge its motor here. Saved on the robot.</div>
+        <div class="trim-grid" id="trimGrid"></div>
       </div>
 
       <div class="settings-section">
@@ -474,8 +512,13 @@ const char index_html[] PROGMEM = R"rawliteral(
         <input type="text" id="wifiSsidManual" placeholder="Network name" style="display:none;">
         <label>Password:</label>
         <input type="password" id="wifiPass" placeholder="WiFi password">
+        <label style="margin-top:12px;">
+          <input type="checkbox" id="wifiRemember" style="width:auto; margin-right:8px;">
+          Remember this network (reconnect after power-off)
+        </label>
         <button class="btn-settings" style="width:100%; margin-top:12px;" onclick="scanWifi()">Scan for Networks</button>
         <button class="btn-settings" style="width:100%; margin-top:8px;" onclick="connectWifi()">Connect</button>
+        <button class="btn-settings" style="width:100%; margin-top:8px; display:none;" id="wifiForgetBtn" onclick="forgetWifi()">Forget Saved Network</button>
         <div id="wifiResult" style="font-size:13px; margin-top:10px; min-height:18px;"></div>
       </div>
 
@@ -539,9 +582,92 @@ const MAX_COMMANDS = 3;
 let motorsLocked = false;
 
 // Load theme on page load
+const SERVO_LABELS = ['R1', 'R2', 'L1', 'L2', 'R4', 'R3', 'L3', 'L4'];
+
 document.addEventListener('DOMContentLoaded', () => {
   loadTheme();
+  buildTrimGrid();
+  loadMyMoves();
+  refreshStatus();
+  setInterval(refreshStatus, 4000);
 });
+
+function buildTrimGrid() {
+  const grid = document.getElementById('trimGrid');
+  SERVO_LABELS.forEach((name, i) => {
+    const wrap = document.createElement('div');
+    const label = document.createElement('label');
+    label.textContent = 'S' + i + ' ' + name;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = -45;
+    input.max = 45;
+    input.step = 1;
+    input.id = 'trim' + i;
+    input.value = 0;
+    wrap.appendChild(label);
+    wrap.appendChild(input);
+    grid.appendChild(wrap);
+  });
+}
+
+function showStatus(text, warn) {
+  const el = document.getElementById('robotStatus');
+  el.textContent = text;
+  el.classList.toggle('warn', !!warn);
+}
+
+function refreshStatus() {
+  if (document.hidden) return;
+  fetch('/api/status').then(r => r.json()).then(d => {
+    let text = d.busy && d.currentCommand ? 'Doing: ' + d.currentCommand : 'Ready';
+    let warn = false;
+    if (d.battery && d.battery.volts > 0) {
+      text += ' | Battery ' + d.battery.volts.toFixed(2) + ' V';
+      if (d.battery.critical) { text += ' - charge me!'; warn = true; }
+      else if (d.battery.low) { text += ' (low)'; warn = true; }
+    }
+    showStatus(text, warn);
+  }).catch(() => {});
+}
+
+// Custom moves saved on the robot (built-in tricks are the buttons above).
+function loadMyMoves() {
+  fetch('/api/moves').then(r => r.json()).then(d => {
+    const names = (d.custom || []).map(n => ({ name: n, custom: true }))
+      .concat((d.legacy || []).map(n => ({ name: n, custom: false })));
+    const box = document.getElementById('myMoves');
+    box.textContent = '';
+    names.forEach(m => {
+      const row = document.createElement('div');
+      row.className = 'custom-move';
+      const b = document.createElement('button');
+      b.className = 'btn-pose';
+      b.textContent = m.name.replace(/[_-]/g, ' ');  // textContent: names are user data
+      b.onclick = () => pose(m.name);
+      row.appendChild(b);
+      if (m.custom) {
+        const del = document.createElement('button');
+        del.className = 'btn-delete';
+        del.textContent = '\u2715';
+        del.title = 'Delete';
+        del.onclick = () => deleteMove(m.name);
+        row.appendChild(del);
+      }
+      box.appendChild(row);
+    });
+    document.getElementById('myMovesSection').style.display = names.length ? 'block' : 'none';
+  }).catch(() => {});
+}
+
+function deleteMove(name) {
+  if (!confirm('Delete the move "' + name + '"?')) return;
+  fetch('/api/moves/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name })
+  }).then(() => loadMyMoves()).catch(console.log);
+}
 
 function loadTheme() {
   const savedColor = localStorage.getItem('themeColor');
@@ -634,7 +760,9 @@ function pose(name) {
   if (!canSendCommand()) return;
   incrementQueue();
   lockMotors(3000);
-  fetch('/cmd?pose=' + name).catch(console.log); 
+  fetch('/cmd?pose=' + encodeURIComponent(name)).then(r => {
+    if (r.status === 503) showStatus('Battery too low - charge me!', true);
+  }).catch(console.log);
 }
 
 function updateMotor(motorNum, value) {
@@ -649,9 +777,13 @@ function openSettings() {
   loadWifiStatus();
   fetch('/getSettings').then(r => r.json()).then(data => {
     document.getElementById('frameDelay').value = data.frameDelay || 100;
-    document.getElementById('walkCycles').value = data.walkCycles || 10;
-    document.getElementById('motorCurrentDelay').value = data.motorCurrentDelay || 20;
-    document.getElementById('motorSpeed').value = data.motorSpeed || 'medium';
+    document.getElementById('motorCurrentDelay').value = data.motorCurrentDelay ?? 20;
+    document.getElementById('motorSpeed').value = data.motorSpeed || 'fast';
+    document.getElementById('relaxAtRest').checked = data.relaxAtRest !== false;
+    (data.subtrim || []).forEach((v, i) => {
+      const el = document.getElementById('trim' + i);
+      if (el) el.value = v;
+    });
     
     // Load theme settings
     const savedColor = localStorage.getItem('themeColor') || '#ff8c42';
@@ -678,7 +810,6 @@ function openSettings() {
   }).catch(() => {
     // Fallback if settings endpoint doesn't exist yet
     document.getElementById('frameDelay').value = 100;
-    document.getElementById('walkCycles').value = 10;
     document.getElementById('motorCurrentDelay').value = 20;
     
     const savedColor = localStorage.getItem('themeColor') || '#ff8c42';
@@ -716,10 +847,12 @@ function closeMotorControl() {
 }
 
 function saveSettings() {
-  const fd = document.getElementById('frameDelay').value;
-  const wc = document.getElementById('walkCycles').value;
-  const mcd = document.getElementById('motorCurrentDelay').value;
-  const ms = document.getElementById('motorSpeed').value;
+  const params = new URLSearchParams();
+  params.set('frameDelay', document.getElementById('frameDelay').value);
+  params.set('motorCurrentDelay', document.getElementById('motorCurrentDelay').value);
+  params.set('motorSpeed', document.getElementById('motorSpeed').value);
+  params.set('relaxAtRest', document.getElementById('relaxAtRest').checked ? '1' : '0');
+  for (let i = 0; i < 8; i++) params.set('trim' + i, document.getElementById('trim' + i).value || 0);
   
   // Save theme color
   const colorSelect = document.getElementById('themeColor');
@@ -728,7 +861,7 @@ function saveSettings() {
   localStorage.setItem('themeColor', themeColor);
   applyTheme(themeColor);
   
-  fetch(`/setSettings?frameDelay=${fd}&walkCycles=${wc}&motorCurrentDelay=${mcd}&motorSpeed=${ms}`)
+  fetch('/setSettings?' + params.toString())
     .then(() => closeSettings())
     .catch(() => closeSettings());
 }
@@ -776,6 +909,12 @@ function loadWifiStatus() {
     } else {
       el.textContent = 'Not connected (Access Point mode only).';
     }
+    if (d.saved) {
+      const saved = document.createElement('div');
+      saved.textContent = 'Remembered network: ' + d.saved;
+      el.appendChild(saved);
+    }
+    document.getElementById('wifiForgetBtn').style.display = d.saved ? 'block' : 'none';
   }).catch(() => {
     document.getElementById('wifiStatus').textContent = 'Status unavailable.';
   });
@@ -836,7 +975,9 @@ function connectWifi() {
   const result = document.getElementById('wifiResult');
   if (!ssid) { result.textContent = 'Please select or enter a network.'; return; }
   result.textContent = 'Connecting to ' + ssid + '… (can take ~15s)';
-  const body = 'ssid=' + encodeURIComponent(ssid) + '&password=' + encodeURIComponent(pass);
+  const remember = document.getElementById('wifiRemember').checked ? '1' : '0';
+  const body = 'ssid=' + encodeURIComponent(ssid) + '&password=' + encodeURIComponent(pass) +
+               '&remember=' + remember;
   fetch('/api/wifi/connect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -875,6 +1016,11 @@ function pollWifiConnect(attempt) {
     if (attempt < 30) setTimeout(() => pollWifiConnect(attempt + 1), 1000);
     else result.textContent = 'Lost contact with the robot. Rejoin its WiFi network and reopen Settings.';
   });
+}
+
+function forgetWifi() {
+  if (!confirm('Forget the saved network? The robot will stay connected until it is switched off.')) return;
+  fetch('/api/wifi/forget', { method: 'POST' }).then(() => loadWifiStatus()).catch(console.log);
 }
 
 let activeGamepadIndex = null;
